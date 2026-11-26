@@ -1439,6 +1439,8 @@ fn marquee_offset(t: f32) -> f32 {
 }
 /// Labels for the recency groups (see `recency_groups`).
 const GROUP_NAMES: [&str; 4] = ["Pinned", "Played in the last week", "Played in the last month", "Everything else"];
+/// Beside the "Pinned" heading: what pinning does.
+const PINNED_NOTE: &str = "MulchLauncher pushes their updates while it runs";
 
 /// How much of a tile's width an icon (rather than cover art) takes up.
 const ICON_SHARE: f32 = 0.6;
@@ -1943,9 +1945,19 @@ impl Render for MulchApp {
                                 .flex()
                                 .items_end()
                                 .justify_center()
-                                .text_xl()
-                                .font_bold()
-                                .child(GROUP_NAMES[section.group]),
+                                .gap_2()
+                                .child(div().text_xl().font_bold().child(GROUP_NAMES[section.group]))
+                                // One line, so the heading keeps its height (the layout counts on it).
+                                .when(section.group == 0, |this| {
+                                    this.child(
+                                        div()
+                                            .pb(px(3.))
+                                            .text_sm()
+                                            .whitespace_nowrap()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(PINNED_NOTE),
+                                    )
+                                }),
                         )
                     })
                     .children(rows),
