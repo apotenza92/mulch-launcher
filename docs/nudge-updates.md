@@ -4,19 +4,104 @@
 
 - Pin a game from the pin button on its poster. Pinned games show first.
 - While MulchLauncher runs (also in the tray), `src/updates.rs` checks each
-  pinned game every minute:
-  - Steam: sets "High priority" (`AutoUpdateBehavior` = 2) and keeps Steam
-    running with `-silent`. To write the setting, it closes Steam, but only
-    when no Steam game runs, and at most once each 10 minutes. Unpinning puts
-    back the earlier value (`steam-auto-update.json`).
-  - Epic, EA, Ubisoft, GOG, Battle.net and Rockstar: keeps the launcher
-    running and minimises its windows. The launcher updates the game.
-  - Epic: if the game's own "Auto update" is off
-    (`<namespace>:<item>:<app>_AutoUpdate=False` in
-    `%LOCALAPPDATA%\EpicGamesLauncher\Saved\Config\WindowsEditor\GameUserSettings.ini`),
-    it turns it on while Epic is closed. Unpinning turns it off again
-    (`epic-auto-update.json`).
-  - Xbox: the Microsoft Store updates it.
+  pinned game every minute. The pin button's tooltip shows the status. The
+  tile shows a pill when an update runs or waits.
+- Rules for changes to launcher settings:
+  - MulchLauncher changes a setting only while that launcher is closed. It
+    takes a new process list just before each write, and finds the launcher
+    by its program names (for example `EpicGamesLauncher.exe`, `upc.exe`,
+    `Battle.net.exe` and the Blizzard `Agent.exe`, `steam.exe`). If the
+    process list fails, or a name is not certain, the launcher counts as running.
+  - Each change is an edit of one value, written through a temporary file
+    that is flushed to the disk. The earlier value goes in a backup file in
+    the data folder, written the same way.
+  - If a backup file is there but can't be read, MulchLauncher changes
+    nothing for that launcher and leaves the file as it is.
+  - A pinned game that a scan doesn't find keeps its settings: nothing is
+    changed or put back for it, and its return is not a new pin.
+  - Unpinning puts the earlier value back when the launcher next closes.
+    MulchLauncher doesn't restart a launcher for that. A backup entry goes
+    only after the write that puts the value back worked.
+- MulchLauncher starts or restarts no launcher while the user is in a
+  full-screen app or game (Windows' `SHQueryUserNotificationState` must say
+  that the user accepts notifications; an error counts as busy), or while
+  a pinned game runs. A game whose path Windows hides counts by its program
+  name (Epic: `LaunchExecutable`; Xbox: the package manifest's programs).
+- Steam: sets "High priority" (`AutoUpdateBehavior` = 2) and keeps Steam
+  running with `-silent`. To write the setting, it closes Steam, but only
+  when no Steam game runs, no pinned game downloads, no Steam window is open,
+  and at most once each 10 minutes (`steam-auto-update.json`). A write that
+  failed, or that Steam undid, gets no Steam restart for 6 hours. Steam
+  gets the same start back-off as the other launchers.
+- Epic, EA, Ubisoft, GOG, Battle.net and Rockstar: keeps the launcher
+  running and minimises its windows (only windows of the launcher's own
+  programs, never a game window). Epic starts with
+  `-silent -launchcontext=boot`, the EA app with `-silent`, and GOG Galaxy
+  with `/launchViaAutoStart`. The EA background service alone does not
+  count as a running EA app. A launcher that closes again within 2 minutes
+  after a start waits twice as long before the next start (10 minutes, then
+  20, 40 and so on, up to 6 hours).
+- Epic (`%LOCALAPPDATA%\EpicGamesLauncher\Saved\Config\WindowsEditor\GameUserSettings.ini`,
+  backup `epic-auto-update.json`):
+  - Changes go to one `[<account>_Settings]` section: the one that holds
+    the game's `_AutoUpdate` key, else the first. Duplicate lines stay.
+  - Turns on the game's own "Auto update"
+    (`<namespace>:<item>:<app>_AutoUpdate`).
+  - Sets `Allow_RetryCanceledUpdates=True`, and `Allow_AutoUpdate=True` if
+    that key is there and is `False`. These go back when no Epic game is pinned.
+  - Restarts Epic once after a new pin, because Epic checks for updates
+    when it starts. Only when no Epic game runs or ran in the last
+    5 minutes, no Epic window is open, and Epic updates nothing. It asks
+    Epic to close (`taskkill /IM`, never `/F`). If Epic still runs after
+    30 s, it gives up and tries no restart for 6 hours.
+  - Tested on 2026-11-26 (Epic 20.3.10): `taskkill /IM` only hides Epic in
+    the tray, so this restart does not occur in practice. The settings above
+    are written only when Epic is fully closed during a check (for example
+    after the user quits it from the tray).
+  - Status "Updating" (best effort, no real update seen yet): the `.item`
+    file's pending manifest exists, its staging folder changed in the last
+    10 minutes, a `DownloadState_<account>.json` names the game, or the
+    install is incomplete. The percent is the staging folder size against
+    the install size.
+  - Else: "Updated N days ago", from `_LastUpdated` in
+    `[<account>_DownloadHistory]`.
+- Battle.net:
+  - Status "Update waiting": the game folder's `.build.info` against
+    `https://<region>.version.battle.net/<product>/versions`. MulchLauncher
+    asks every 30 minutes per game, on a thread of its own, with a 10 s limit.
+  - The code that sets `AutoUpdate` from `"false"` to `"true"` in
+    `%APPDATA%\Battle.net\Battle.net.config` is off
+    (`BATTLENET_SETTINGS_WRITES`), until a test shows the value format.
+  - The Agent's local API is not used: it refuses programs that Blizzard
+    did not sign.
+- EA app: status from the last `sendInstallStatus` line in
+  `EADesktopVerbose.log` (update waiting, updating), read one line at a
+  time. If only the rotated-out `.bak` log has a line for the game, the
+  state counts as unknown. If the last `auto_games_update` value in its
+  settings log is `false`, the tooltip tells the user to turn on automatic
+  game updates. MulchLauncher keeps only those lines (other lines can hold
+  a token) and writes no EA file.
+- Ubisoft: the backup goes only when the value is known (when the file can't
+  be read, it stays). It turns on `autoPatching: enabled` in
+  `%LOCALAPPDATA%\Ubisoft Game Launcher\settings.yaml` (one line, backup
+  `ubisoft-auto-update.json`). No file shows the update state of a game.
+- GOG: status "Update waiting" when `buildId` in `goggame-<id>.info` is an
+  older public build on the main branch in
+  `https://content-system.gog.com/products/<id>/os/windows/builds?generation=2`
+  (asked every 30 minutes, 10 s limit). A build that the list doesn't have
+  gives no answer. No settings change.
+- Rockstar: status from the last `[titlestorage] Installed titles:` table in
+  `<Documents>\Rockstar Games\Launcher\launcher.log` (`Needs update`). The
+  launcher writes this table when it starts, so the tooltip says "at the
+  last Rockstar Games start". No settings change.
+- Xbox: the Microsoft Store updates it. Its install queue
+  (`AppInstallManager.AppInstallItems`) shows the progress. The setting
+  `store_updates` in `settings.json` (off by default, not tested) also asks
+  the Store to update the game every 6 hours
+  (`UpdateAppByPackageFamilyNameAsync`, with a 30 s limit for the answer).
+  It restarts an item only when it is ready to download, never one that
+  the user, a metered network or a low battery paused. If the Store answers
+  "access denied", MulchLauncher stops asking until it restarts.
 - Closing the window keeps the app in the tray. The tray menu has "Start with
   Windows" (a Store startup task, off by default).
 
@@ -35,9 +120,8 @@ No launcher shows its game buttons to UI Automation. Thus MulchLauncher
 cannot press "Update" without moving the real mouse. Instead, it uses each
 launcher's own auto-update setting and keeps the launcher running.
 
-To add for EA, Ubisoft and Battle.net: their per-game auto-update setting.
-Their files have no such value until the user changes it. Find the format
-with a test account before writing code for it.
+Not done: the per-game auto-update settings of EA and Ubisoft (nobody found
+where they are kept), and a way to make GOG or Rockstar check now.
 
 The rest of this plan is not done yet.
 

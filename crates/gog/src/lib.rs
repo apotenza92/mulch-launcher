@@ -63,3 +63,5 @@ impl Library for Gog {
         games
     }
 }
+
+pub mod updates;

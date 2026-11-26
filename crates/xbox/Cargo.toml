@@ -7,4 +7,9 @@ license = "MIT"
 publish = false
 [dependencies]
 mulch-core = { workspace = true }
-windows = { workspace = true, features = ["ApplicationModel", "ApplicationModel_Core", "Foundation", "Foundation_Collections", "Management_Deployment", "Storage", "Win32_System_WinRT"] }
+windows = { workspace = true, features = ["ApplicationModel", "ApplicationModel_Core", "Foundation", "Foundation_Collections", "Management_Deployment", "Storage", "System", "Win32_System_WinRT"] }
+# For the generated Store bindings (see src/install_control.rs). The same
+# versions as the windows crate uses.
+windows-core = "0.61"
+windows-future = "0.2"
+windows-collections = "0.2"

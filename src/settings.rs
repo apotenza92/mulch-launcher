@@ -36,6 +36,9 @@ pub struct Settings {
     /// Pinned games (by id), in the order they were pinned: shown first and
     /// kept up to date while MulchLauncher runs.
     pub pinned: Vec<String>,
+    /// Ask the Microsoft Store to update pinned Xbox games now. Off by
+    /// default: not tested yet (the Store can refuse other apps).
+    pub store_updates: bool,
 }
 
 fn path() -> Option<PathBuf> {

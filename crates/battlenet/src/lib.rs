@@ -176,3 +176,6 @@ mod tests {
         assert_eq!(uid(cmd), Some("prometheus"));
     }
 }
+
+pub mod product_db;
+pub mod updates;

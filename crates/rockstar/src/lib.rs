@@ -95,3 +95,5 @@ mod tests {
         assert_eq!(title_id(cmd).as_deref(), Some("rdr2"));
     }
 }
+
+pub mod updates;

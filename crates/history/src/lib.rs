@@ -111,6 +111,60 @@ fn process_paths() -> Vec<String> {
     processes().into_iter().map(|(_, path)| path).collect()
 }
 
+/// One running process, from Windows' process list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Process {
+    pub id: u32,
+    /// The program's file name, for example `steam.exe`. Windows gives it for every process.
+    pub name: String,
+    /// The full path, when Windows lets us query the process.
+    pub path: Option<String>,
+}
+
+/// Every running process, with its file name even when its path can't be
+/// read. `None` when Windows can't list the processes.
+pub fn process_table() -> Option<Vec<Process>> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    use windows::core::PWSTR;
+
+    let mut table = Vec::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let listed = Process32FirstW(snapshot, &mut entry).is_ok();
+        if listed {
+            loop {
+                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                let mut path = None;
+                if let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, entry.th32ProcessID) {
+                    let mut buffer = [0u16; 1024];
+                    let mut len = buffer.len() as u32;
+                    if QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut len)
+                        .is_ok()
+                    {
+                        path = Some(String::from_utf16_lossy(&buffer[..len as usize]));
+                    }
+                    let _ = CloseHandle(process);
+                }
+                table.push(Process { id: entry.th32ProcessID, name, path });
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+        // A list with no processes at all is a failed list.
+        (listed && !table.is_empty()).then_some(table)
+    }
+}
+
 /// Each running process (that we're allowed to query): its id and full executable path.
 pub fn processes() -> Vec<(u32, String)> {
     use windows::Win32::Foundation::CloseHandle;

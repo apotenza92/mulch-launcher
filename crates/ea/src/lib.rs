@@ -21,3 +21,5 @@ impl Library for Ea {
         Vec::new()
     }
 }
+
+pub mod updates;

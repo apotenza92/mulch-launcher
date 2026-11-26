@@ -391,7 +391,10 @@ impl MulchApp {
         }
         // Also runs with nothing pinned, to put back Steam settings of games just unpinned.
         let pinned: Vec<Game> = self.games.iter().filter(|g| self.is_pinned(g)).cloned().collect();
+        // The pinned ids too: a pinned game missing from this scan keeps its settings.
+        let pinned_ids = self.settings.pinned.clone();
         let launchers = self.launchers.clone();
+        let store_updates = self.settings.store_updates;
         self.checking_updates = true;
         let updater = self.updater.clone();
         cx.spawn(async move |this, cx| {
@@ -399,7 +402,9 @@ impl MulchApp {
                 .background_spawn(async move {
                     // A failed check must never take the app down with it.
                     let check = std::panic::AssertUnwindSafe(|| {
-                        updater.lock().unwrap_or_else(|e| e.into_inner()).check(&pinned, &launchers)
+                        let mut updater = updater.lock().unwrap_or_else(|e| e.into_inner());
+                        updater.store_updates = store_updates;
+                        updater.check(&pinned, &pinned_ids, &launchers)
                     });
                     std::panic::catch_unwind(check).unwrap_or_default()
                 })
@@ -408,6 +413,9 @@ impl MulchApp {
                 app.checking_updates = false;
                 // Only games still pinned.
                 app.update_status = statuses.into_iter().filter(|(id, _)| app.settings.pinned.contains(id)).collect();
+                for (id, status) in &app.update_status {
+                    mulch_launcher::trace::mark(&format!("status {id}: {}", status.label()));
+                }
                 if let Some(tray) = &app.tray {
                     tray.set_tooltip(&app.tray_tooltip());
                 }
@@ -760,7 +768,9 @@ impl MulchApp {
                 }),
             );
         let pin_tip = match (pinned, self.update_status.get(&game.id)) {
-            (true, Some(status)) => format!("Unpin. {}", status.label()),
+            (true, Some(status)) => {
+                format!("Unpin (changed launcher settings go back when the launcher next closes). {}", status.label())
+            }
             (true, None) => "Unpin".to_string(),
             (false, _) => "Pin: show it first and keep it up to date while MulchLauncher runs".to_string(),
         };

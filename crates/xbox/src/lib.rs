@@ -17,6 +17,12 @@ use windows::Management::Deployment::PackageManager;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::core::HSTRING;
 
+/// `Windows.ApplicationModel.Store.Preview.InstallControl`, which the
+/// windows crate doesn't include. Made with windows-bindgen 0.61.1 from
+/// `C:\Windows\System32\WinMetadata\Windows.ApplicationModel.winmd`.
+mod install_control;
+pub mod updates;
+
 const GAME_CONFIGS: &[&str] = &["MicrosoftGame.config", "xboxservices.config"];
 
 /// Xbox's own apps also ship Xbox Live configs but aren't games.
@@ -223,9 +229,42 @@ fn resolve_asset(install_dir: &Path, reference: &str) -> Option<PathBuf> {
         .map(|entry| entry.path())
 }
 
+/// The file names of the programs that a package's manifest names
+/// (`Executable="..."`), to see the game run when Windows hides its path.
+pub fn executable_names(install_dir: &Path) -> Vec<String> {
+    fs::read_to_string(install_dir.join("AppxManifest.xml")).map(|text| executables_in(&text)).unwrap_or_default()
+}
+
+fn executables_in(manifest: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut rest = manifest;
+    while let Some(at) = rest.find("Executable=\"") {
+        rest = &rest[at..];
+        if let Some(value) = attribute(rest, "Executable")
+            && let Some(name) = value.rsplit(['\\', '/']).next().filter(|n| n.to_ascii_lowercase().ends_with(".exe"))
+            && !names.iter().any(|n| n.eq_ignore_ascii_case(name))
+        {
+            names.push(name.to_string());
+        }
+        rest = &rest["Executable=\"".len()..];
+    }
+    names
+}
+
 /// Value of `name="..."` in an XML document (enough for these configs).
 fn attribute<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let start = text.find(&format!("{name}=\""))? + name.len() + 2;
     let len = text[start..].find('"')?;
     Some(&text[start..start + len])
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reads_the_program_names_of_a_package() {
+        let manifest = r#"<Applications><Application Id="Game" Executable="gamelaunchhelper.exe" EntryPoint="Windows.FullTrustApplication"/>
+            <Application Id="Two" Executable="Binaries\Win64\Game-Win64-Shipping.exe"/><Extension Executable="GAMELAUNCHHELPER.EXE"/>
+            <Application Id="Web" Executable="$targetnametoken$"/></Applications>"#;
+        assert_eq!(super::executables_in(manifest), ["gamelaunchhelper.exe", "Game-Win64-Shipping.exe"]);
+    }
 }

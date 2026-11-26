@@ -251,7 +251,7 @@ pub mod updates {
         let text = fs::read_to_string(manifest)?;
         let changed = with_auto_update(&text, value).ok_or_else(|| io::Error::other("no AppState in the manifest"))?;
         if changed != text {
-            fs::write(manifest, changed)?;
+            mulch_core::files::replace_file(manifest, &changed)?;
         }
         Ok(())
     }

@@ -4389,6 +4389,7 @@ version = "0.1.0"
 dependencies = [
  "mulch-core",
  "serde_json",
+ "ureq",
 ]
 
 [[package]]
@@ -4414,6 +4415,7 @@ name = "mulch-ea"
 version = "0.1.0"
 dependencies = [
  "mulch-core",
+ "serde_json",
 ]
 
 [[package]]
@@ -4430,6 +4432,8 @@ name = "mulch-gog"
 version = "0.1.0"
 dependencies = [
  "mulch-core",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]
@@ -4496,6 +4500,7 @@ name = "mulch-rockstar"
 version = "0.1.0"
 dependencies = [
  "mulch-core",
+ "windows 0.61.3",
 ]
 
 [[package]]
@@ -4526,6 +4531,9 @@ version = "0.1.0"
 dependencies = [
  "mulch-core",
  "windows 0.61.3",
+ "windows-collections 0.2.0",
+ "windows-core 0.61.2",
+ "windows-future 0.2.1",
 ]
 
 [[package]]

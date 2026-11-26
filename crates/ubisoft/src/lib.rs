@@ -58,3 +58,5 @@ impl Library for Ubisoft {
 fn folder_name(dir: &Path) -> String {
     dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
+
+pub mod updates;

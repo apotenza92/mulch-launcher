@@ -7,3 +7,4 @@ license = "MIT"
 publish = false
 [dependencies]
 mulch-core = { workspace = true }
+windows = { workspace = true, features = ["Win32_System_Com", "Win32_UI_Shell"] }
