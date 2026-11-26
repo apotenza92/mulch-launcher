@@ -170,3 +170,184 @@ fn scan() -> Vec<Game> {
     }
     games
 }
+
+/// Keeping games up to date: what Steam says about one installed game, and
+/// its per-game auto-update setting.
+pub mod updates {
+    use super::{library_folders, steam_root, vdf};
+    use mulch_core::registry::{self, HKEY_CURRENT_USER};
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    /// `AutoUpdateBehavior` values (Properties > Updates in Steam).
+    pub const ALWAYS: &str = "0";
+    pub const HIGH_PRIORITY: &str = "2";
+
+    /// `StateFlags` bits (Steam's `EAppState`).
+    const UPDATE_REQUIRED: u32 = 2;
+    const UPDATE_RUNNING: u32 = 256;
+    const UPDATE_PAUSED: u32 = 512;
+    const UPDATE_STARTED: u32 = 1024;
+    const DOWNLOADING: u32 = 1_048_576;
+    const STAGING: u32 = 2_097_152;
+    const COMMITTING: u32 = 4_194_304;
+
+    /// One game's update state, from its `appmanifest_<id>.acf`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AppState {
+        pub flags: u32,
+        pub auto_update: Option<String>,
+        pub bytes_to_download: u64,
+        pub bytes_downloaded: u64,
+    }
+
+    impl AppState {
+        /// Steam is working on an update now.
+        pub fn updating(&self) -> bool {
+            self.flags & (UPDATE_RUNNING | UPDATE_STARTED | DOWNLOADING | STAGING | COMMITTING) != 0
+        }
+
+        /// An update is waiting (queued, paused or not started).
+        pub fn update_waiting(&self) -> bool {
+            !self.updating() && self.flags & (UPDATE_REQUIRED | UPDATE_PAUSED) != 0
+        }
+
+        /// How far the download is, 0 to 100, while updating.
+        pub fn percent(&self) -> Option<u8> {
+            (self.updating() && self.bytes_to_download > 0)
+                .then(|| (self.bytes_downloaded.min(self.bytes_to_download) * 100 / self.bytes_to_download) as u8)
+        }
+    }
+
+    /// The install manifest of `app_id`, in whichever library has it.
+    pub fn manifest(app_id: &str) -> Option<PathBuf> {
+        let root = steam_root()?;
+        library_folders(&root)
+            .into_iter()
+            .map(|library| library.join("steamapps").join(format!("appmanifest_{app_id}.acf")))
+            .find(|path| path.is_file())
+    }
+
+    pub fn read_state(manifest: &Path) -> Option<AppState> {
+        parse_state(&fs::read_to_string(manifest).ok()?)
+    }
+
+    fn parse_state(text: &str) -> Option<AppState> {
+        let parsed = vdf::parse(text);
+        let app = parsed.obj("AppState")?;
+        let number = |key: &str| app.str(key).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        Some(AppState {
+            flags: number("StateFlags") as u32,
+            auto_update: app.str("AutoUpdateBehavior").map(String::from),
+            bytes_to_download: number("BytesToDownload"),
+            bytes_downloaded: number("BytesDownloaded"),
+        })
+    }
+
+    /// Sets the game's `AutoUpdateBehavior`. Steam keeps its own copy while it
+    /// runs and writes it back on exit, so only call this while Steam is closed.
+    pub fn set_auto_update(manifest: &Path, value: &str) -> io::Result<()> {
+        let text = fs::read_to_string(manifest)?;
+        let changed = with_auto_update(&text, value).ok_or_else(|| io::Error::other("no AppState in the manifest"))?;
+        if changed != text {
+            fs::write(manifest, changed)?;
+        }
+        Ok(())
+    }
+
+    /// `text` with its `AutoUpdateBehavior` line set to `value` (added after
+    /// `StateFlags` if missing), keeping everything else as it was.
+    fn with_auto_update(text: &str, value: &str) -> Option<String> {
+        parse_state(text)?;
+        let key = "\"AutoUpdateBehavior\"";
+        let mut out = String::with_capacity(text.len() + 32);
+        let mut found = false;
+        for line in text.split_inclusive('\n') {
+            let trimmed = line.trim_start();
+            // Byte-safe: other lines can hold characters such as "™".
+            let is_key =
+                trimmed.as_bytes().get(..key.len()).is_some_and(|start| start.eq_ignore_ascii_case(key.as_bytes()));
+            if !found && is_key {
+                let indent = &line[..line.len() - trimmed.len()];
+                let ending = if line.ends_with("\r\n") {
+                    "\r\n"
+                } else if line.ends_with('\n') {
+                    "\n"
+                } else {
+                    ""
+                };
+                out.push_str(&format!("{indent}\"AutoUpdateBehavior\"\t\t\"{value}\"{ending}"));
+                found = true;
+            } else {
+                out.push_str(line);
+            }
+        }
+        if found {
+            return Some(out);
+        }
+        // Not there: add it after StateFlags, with the same indent.
+        let mut added = String::with_capacity(out.len() + 32);
+        let mut done = false;
+        for line in out.split_inclusive('\n') {
+            added.push_str(line);
+            let trimmed = line.trim_start();
+            if !done && trimmed.to_ascii_lowercase().starts_with("\"stateflags\"") {
+                let indent = &line[..line.len() - trimmed.len()];
+                let ending = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
+                added.push_str(&format!("{indent}\"AutoUpdateBehavior\"\t\t\"{value}\"{ending}"));
+                done = true;
+            }
+        }
+        done.then_some(added)
+    }
+
+    /// Steam's own program.
+    pub fn steam_exe() -> Option<PathBuf> {
+        let exe = steam_root()?.join("steam.exe");
+        exe.is_file().then_some(exe)
+    }
+
+    /// The Steam game running now, if any (Steam sets this while one runs).
+    pub fn running_app_id() -> Option<u32> {
+        let key = registry::open(HKEY_CURRENT_USER, r"Software\Valve\Steam")?;
+        key.get_value::<u32, _>("RunningAppID").ok().filter(|&id| id != 0)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const MANIFEST: &str = "\"AppState\"\r\n{\r\n\t\"appid\"\t\t\"730\"\r\n\t\"name\"\t\t\"STAR WARS™ Knights\"\r\n\t\"StateFlags\"\t\t\"1026\"\r\n\t\"BytesToDownload\"\t\t\"200\"\r\n\t\"BytesDownloaded\"\t\t\"50\"\r\n\t\"AutoUpdateBehavior\"\t\t\"0\"\r\n}\r\n";
+
+        #[test]
+        fn reads_update_progress() {
+            let state = parse_state(MANIFEST).unwrap();
+            assert!(state.updating());
+            assert!(!state.update_waiting());
+            assert_eq!(state.percent(), Some(25));
+            assert_eq!(state.auto_update.as_deref(), Some("0"));
+        }
+
+        #[test]
+        fn an_update_not_started_is_waiting() {
+            let state = parse_state(&MANIFEST.replace("1026", "6")).unwrap();
+            assert!(state.update_waiting());
+            assert_eq!(state.percent(), None);
+        }
+
+        #[test]
+        fn changes_only_the_auto_update_line() {
+            let changed = with_auto_update(MANIFEST, HIGH_PRIORITY).unwrap();
+            assert_eq!(changed, MANIFEST.replace("\"AutoUpdateBehavior\"\t\t\"0\"", "\"AutoUpdateBehavior\"\t\t\"2\""));
+        }
+
+        #[test]
+        fn adds_a_missing_auto_update_line() {
+            let without = MANIFEST.replace("\t\"AutoUpdateBehavior\"\t\t\"0\"\r\n", "");
+            let changed = with_auto_update(&without, HIGH_PRIORITY).unwrap();
+            assert_eq!(parse_state(&changed).unwrap().auto_update.as_deref(), Some("2"));
+            assert!(changed.contains("\"StateFlags\"\t\t\"1026\"\r\n\t\"AutoUpdateBehavior\"\t\t\"2\"\r\n"));
+        }
+    }
+}

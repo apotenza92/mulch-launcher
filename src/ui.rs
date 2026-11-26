@@ -1,6 +1,6 @@
-//! The main window: a slim title bar, a toolbar (chat apps and launchers on
-//! the left, buttons on the right) and every detected game as a tile, grouped
-//! by when it was last played and sized so they all fit if they can.
+//! The main window: a slim title bar, a toolbar (the theme and Add a game),
+//! every detected game as a tile, grouped by when it was last played and
+//! sized so they all fit if they can, and a bottom bar of launchers and chat apps.
 
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::notification::Notification;
@@ -20,6 +20,7 @@ use mulch_launcher::layout::{
 use mulch_launcher::scan::{self, Action, Art, Game, Launcher, Platform, ScanResult};
 use mulch_launcher::settings::{Settings, ThemeChoice};
 use mulch_launcher::sizes::{self, Sizes};
+use mulch_launcher::updates::{self, Status, Updater};
 use mulch_manual as manual;
 use mulch_posters as posters;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -27,10 +28,14 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use crate::background::{self, Tray, TrayCommand};
 
 const APP_NAME: &str = "MulchLauncher";
 
-pub fn run() {
+/// `hidden`: Windows started it, so it starts in the tray.
+pub fn run(hidden: bool) {
     mulch_launcher::trace::mark("creating app");
     let app = gpui_kit::application();
     mulch_launcher::trace::mark("app created");
@@ -51,6 +56,8 @@ pub fn run() {
             // The width also grows to fit the toolbar (see `update_min_width`).
             window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(360.))),
             app_id: Some(APP_NAME.into()),
+            show: !hidden,
+            focus: !hidden,
             ..Default::default()
         };
         mulch_launcher::trace::mark("opening window");
@@ -69,6 +76,8 @@ struct MulchApp {
     add_panel: Option<AddPanel>,
     /// The native window, once known.
     hwnd: Option<isize>,
+    /// The window's size rules are in place (see `update_min_width`).
+    size_hook_installed: bool,
     /// Launcher icons resampled to exactly their size on screen (by original),
     /// and the display scale they were made for.
     sized_icons: HashMap<PathBuf, PathBuf>,
@@ -108,6 +117,15 @@ struct MulchApp {
     settings: Settings,
     /// The theme button's tooltip text, read as it's drawn so it updates while showing.
     theme_tip: Rc<Cell<&'static str>>,
+    /// The tray icon, which keeps the app running with its window closed.
+    tray: Option<Tray>,
+    /// Where each pinned game is with its updates.
+    update_status: HashMap<String, Status>,
+    /// Keeps pinned games up to date (used off the UI thread).
+    updater: Arc<Mutex<Updater>>,
+    /// An update check is running, and another was asked for meanwhile.
+    checking_updates: bool,
+    recheck_updates: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -141,7 +159,13 @@ impl MulchApp {
             add_panel: None,
             settings: Settings::load(),
             theme_tip: Rc::default(),
-            hwnd: None,
+            tray: Tray::new(),
+            update_status: HashMap::new(),
+            updater: Arc::default(),
+            checking_updates: false,
+            recheck_updates: false,
+            hwnd: native_window(window),
+            size_hook_installed: false,
             sized_icons: HashMap::new(),
             icon_scale: 1.,
             backdrops: HashMap::new(),
@@ -178,11 +202,21 @@ impl MulchApp {
             ],
         };
         app.apply_theme(window, cx);
+        // Closing the window keeps the app in the tray, so pinned games keep
+        // updating. Quit from the tray icon.
+        if let Some(tray) = &app.tray {
+            tray.set_start_with_windows(background::start_with_windows());
+            let hwnd = app.hwnd;
+            window.on_window_should_close(cx, move |_, _| {
+                hide_window(hwnd);
+                false
+            });
+        }
         // Last time's library, posters and all, on the very first frame; the
         // scan that follows brings it up to date.
         if let Some(games) = load_library() {
             app.games = games;
-            app.history.sort(&mut app.games);
+            app.sort_games();
         } else if !app.settings.add_found_games {
             app.settings.add_found_games = true;
             app.settings.save();
@@ -190,6 +224,8 @@ impl MulchApp {
         app.rescan(cx);
         app.watch_for_running_games(cx);
         app.watch_for_library_changes(cx);
+        app.watch_tray(cx);
+        app.keep_pinned_games_updated(cx);
         mulch_launcher::trace::mark("app new done");
         app
     }
@@ -267,10 +303,140 @@ impl MulchApp {
         .detach();
     }
 
+    /// Pinned games first, then the rest; each most recently played first.
+    fn sort_games(&mut self) {
+        self.history.sort(&mut self.games);
+        let pinned = &self.settings.pinned;
+        self.games.sort_by_key(|g| !pinned.contains(&g.id));
+    }
+
+    fn is_pinned(&self, game: &Game) -> bool {
+        self.settings.pinned.contains(&game.id)
+    }
+
+    fn toggle_pin(&mut self, game: &Game, cx: &mut Context<Self>) {
+        if let Some(ix) = self.settings.pinned.iter().position(|id| *id == game.id) {
+            self.settings.pinned.remove(ix);
+            self.update_status.remove(&game.id);
+        } else {
+            self.settings.pinned.push(game.id.clone());
+            self.update_status.insert(game.id.clone(), Status::Checking);
+        }
+        self.settings.save();
+        self.sort_games();
+        self.check_updates(cx);
+        cx.notify();
+    }
+
+    /// Answers the tray icon, and another copy of the app asking this one to show itself.
+    fn watch_tray(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TRAY_POLL_INTERVAL).await;
+                let alive = this.update(cx, |app, cx| {
+                    let mut commands = app.tray.as_ref().map(Tray::poll).unwrap_or_default();
+                    if background::show_requested() {
+                        commands.push(TrayCommand::Show);
+                    }
+                    for command in commands {
+                        match command {
+                            TrayCommand::Show => show_window(app.hwnd),
+                            TrayCommand::Quit => cx.quit(),
+                            TrayCommand::ToggleStartWithWindows => app.toggle_start_with_windows(),
+                        }
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_start_with_windows(&mut self) {
+        let wanted = !background::start_with_windows();
+        let result = background::set_start_with_windows(wanted);
+        if let Some(tray) = &self.tray {
+            tray.set_start_with_windows(background::start_with_windows());
+        }
+        if let Err(why) = result {
+            show_window(self.hwnd);
+            message_box("Couldn't change Start with Windows", &why);
+        }
+    }
+
+    /// Every minute (and at once when a game is pinned or unpinned), makes
+    /// sure each pinned game's launcher will update it, and shows how far it is.
+    fn keep_pinned_games_updated(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(updates::CHECK_INTERVAL).await;
+                if this.update(cx, |app, cx| app.check_updates(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn check_updates(&mut self, cx: &mut Context<Self>) {
+        // The launchers aren't known until the first scan is done (which checks then).
+        if self.launchers.is_empty() && self.scanning {
+            return;
+        }
+        if self.checking_updates {
+            self.recheck_updates = true;
+            return;
+        }
+        // Also runs with nothing pinned, to put back Steam settings of games just unpinned.
+        let pinned: Vec<Game> = self.games.iter().filter(|g| self.is_pinned(g)).cloned().collect();
+        let launchers = self.launchers.clone();
+        self.checking_updates = true;
+        let updater = self.updater.clone();
+        cx.spawn(async move |this, cx| {
+            let statuses = cx
+                .background_spawn(async move {
+                    // A failed check must never take the app down with it.
+                    let check = std::panic::AssertUnwindSafe(|| {
+                        updater.lock().unwrap_or_else(|e| e.into_inner()).check(&pinned, &launchers)
+                    });
+                    std::panic::catch_unwind(check).unwrap_or_default()
+                })
+                .await;
+            this.update(cx, |app, cx| {
+                app.checking_updates = false;
+                // Only games still pinned.
+                app.update_status = statuses.into_iter().filter(|(id, _)| app.settings.pinned.contains(id)).collect();
+                if let Some(tray) = &app.tray {
+                    tray.set_tooltip(&app.tray_tooltip());
+                }
+                if std::mem::take(&mut app.recheck_updates) {
+                    app.check_updates(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The tray icon's tooltip: the app's name and any pinned game updating.
+    fn tray_tooltip(&self) -> String {
+        let mut text = APP_NAME.to_string();
+        for game in self.games.iter().filter(|g| self.is_pinned(g)) {
+            if let Some(status) = self.update_status.get(&game.id).filter(|s| s.is_busy()) {
+                text.push_str(&format!("\n{}: {}", game.name, status.short()));
+            }
+        }
+        // Windows cuts tray tooltips at 127 characters.
+        text.chars().take(127).collect()
+    }
+
     /// Re-sorts most recently played first (never-played games A-Z).
     fn resort(&mut self, cx: &mut Context<Self>) {
         self.history.refresh_windows_record();
-        self.history.sort(&mut self.games);
+        self.sort_games();
         cx.notify();
     }
 
@@ -362,7 +528,7 @@ impl MulchApp {
         // Only games with nothing to show yet (new ones) wait for their art;
         // everything already showing stays exactly as it is.
         self.art_pending = wanted.iter().filter(|g| g.art.is_none()).map(|g| g.id.clone()).collect();
-        self.history.sort(&mut self.games);
+        self.sort_games();
         self.launchers = result.launchers;
         // Launchers with the most games first; ties alphabetical.
         let games_on =
@@ -372,6 +538,7 @@ impl MulchApp {
         self.launchers = launchers;
         self.social = result.social;
         self.confirm_remove = None;
+        self.check_updates(cx);
         cx.notify();
         (wanted, wanted_launchers)
     }
@@ -570,6 +737,35 @@ impl MulchApp {
         let play =
             glass_slot(GLASS_PLAY_BUTTON, with_tooltip(play, "Play")).absolute().left(px(x - half)).top(px(y - half));
 
+        // Pin or unpin, small, in the top right corner. A pinned game's
+        // tooltip also says where it is with its updates.
+        let pinned = self.is_pinned(game);
+        let pin_icon = if pinned { "mulch/pin-filled.svg" } else { "mulch/pin.svg" };
+        let to_pin = game.clone();
+        let pin = self
+            .glass(
+                &game.id,
+                "pin",
+                Icon::empty().path(pin_icon).size(px(PIN_BUTTON * ICON_FILL)).into_any_element(),
+                PIN_BUTTON,
+                false,
+                dark,
+                cx,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |app, _, _, cx| {
+                    app.action_pressed = Some(std::time::Instant::now());
+                    app.toggle_pin(&to_pin, cx);
+                }),
+            );
+        let pin_tip = match (pinned, self.update_status.get(&game.id)) {
+            (true, Some(status)) => format!("Unpin. {}", status.label()),
+            (true, None) => "Unpin".to_string(),
+            (false, _) => "Pin: show it first and keep it up to date while MulchLauncher runs".to_string(),
+        };
+        let pin = glass_slot(PIN_BUTTON, with_tooltip(pin, pin_tip)).absolute().top(px(PIN_INSET)).right(px(PIN_INSET));
+
         // How much disk the game takes, once it's been measured.
         let size_pill = self.sizes.get(&game.id).map(|bytes| {
             h_flex()
@@ -586,6 +782,7 @@ impl MulchApp {
             .left_0()
             .size_full()
             .child(play)
+            .child(pin)
             .child(
                 h_flex()
                     .absolute()
@@ -850,8 +1047,7 @@ impl MulchApp {
     }
 
     /// The bar under the title bar, always showing: the theme on the left,
-    /// the launchers and chat apps in the middle, Add a game on the right.
-    /// (The library re-checks itself.)
+    /// Add a game on the right. (The library re-checks itself.)
     fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let add = quick_tooltip(
             "add-game-tip",
@@ -875,8 +1071,6 @@ impl MulchApp {
                 Tooltip::element(move |_, _| tip.get()).build(window, cx)
             })
             .tooltip_show_delay(TOOLTIP_DELAY);
-        // Side columns of equal width keep the launchers centred in the window.
-        let side = || h_flex().w(px(LAUNCHER_SIZE)).flex_shrink_0().items_center();
         h_flex()
             .h(px(TOOLBAR_HEIGHT))
             .flex_shrink_0()
@@ -885,10 +1079,33 @@ impl MulchApp {
             .border_color(cx.theme().border)
             .px(px(GRID_MARGIN_X))
             .items_center()
-            .child(side().child(theme))
-            .child(h_flex().flex_1().justify_center().child(self.launcher_row(cx)))
-            .child(side().justify_end().child(add))
+            .justify_between()
+            .child(theme)
+            .child(add)
             .into_any_element()
+    }
+
+    /// The bar at the bottom of the window: the launchers and chat apps,
+    /// centred. Not shown when none are installed.
+    fn bottom_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.launchers.is_empty() && self.social.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let (background, border) = (theme.background, theme.border);
+        let bar = h_flex()
+            .size_full()
+            .bg(background)
+            // A line over it, to match the toolbar.
+            .border_t_1()
+            .border_color(border)
+            .px(px(GRID_MARGIN_X))
+            .items_center()
+            .justify_center()
+            .child(self.launcher_row(cx));
+        // Deferred above a hovered tile's buttons (also deferred, so not
+        // clipped by the library), which can reach down past its bottom edge.
+        Some(div().h(px(TOOLBAR_HEIGHT)).flex_shrink_0().child(deferred(bar).with_priority(2)).into_any_element())
     }
     /// Applies the chosen theme (for "same as Windows", whichever Windows is using).
     fn apply_theme(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -904,19 +1121,20 @@ impl MulchApp {
         cx.notify();
     }
 
-    /// How many games were played in the last week, the last month (but not
-    /// the last week) and before that or never. Games are sorted most recent first, so each
-    /// group follows the one before.
-    fn recency_groups(&self) -> [usize; 3] {
+    /// How many games are pinned, and of the rest, how many were played in
+    /// the last week, the last month (but not the last week) and before that
+    /// or never. Games are sorted that way, so each group follows the one before.
+    fn recency_groups(&self) -> [usize; 4] {
         const DAY: u64 = 24 * 60 * 60;
         let now = history::now();
-        let mut groups = [0; 3];
+        let mut groups = [0; 4];
         for game in &self.games {
             let age = self.history.last_played(game).map(|when| now.saturating_sub(when));
             let group = match age {
-                Some(age) if age <= 7 * DAY => 0,
-                Some(age) if age <= 30 * DAY => 1,
-                _ => 2,
+                _ if self.is_pinned(game) => 0,
+                Some(age) if age <= 7 * DAY => 1,
+                Some(age) if age <= 30 * DAY => 2,
+                _ => 3,
             };
             groups[group] += 1;
         }
@@ -932,11 +1150,11 @@ impl MulchApp {
             self.sized_icons.clear();
             self.size_icons(cx);
         }
-        if self.hwnd.is_none() {
-            if let Ok(RawWindowHandle::Win32(handle)) = HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
-                let hwnd = handle.hwnd.get();
+        if !self.size_hook_installed {
+            self.hwnd = self.hwnd.or_else(|| native_window(window));
+            if let Some(hwnd) = self.hwnd {
                 crate::window_size::install(hwnd);
-                self.hwnd = Some(hwnd);
+                self.size_hook_installed = true;
             }
         }
         if let Some(hwnd) = self.hwnd {
@@ -1056,7 +1274,7 @@ impl MulchApp {
     }
 
     /// The launchers (most games first, ties A to Z), then chat apps, in a
-    /// centred row at the top of the game list.
+    /// centred row in the bottom bar.
     fn launcher_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let launchers = self.launchers.iter().enumerate().map(|(ix, l)| self.launcher_icon(("launcher", ix), l, cx));
         let launchers: Vec<AnyElement> = launchers.collect();
@@ -1140,6 +1358,22 @@ impl MulchApp {
                     .bg(theme.muted)
                     .child(poster),
             )
+            // A pinned game's pin, and how its update is going, while not hovered.
+            .when(!hovered && self.is_pinned(game), |tile| {
+                let dark = cx.theme().mode.is_dark();
+                let status = self.update_status.get(&game.id).filter(|s| s.is_busy());
+                tile.child(
+                    h_flex()
+                        .absolute()
+                        .top(px(PIN_INSET))
+                        .left(px(PIN_INSET))
+                        .right(px(PIN_INSET))
+                        .justify_end()
+                        .gap_1()
+                        .children(status.map(|status| size_pill(status.short(), dark)))
+                        .child(pin_badge(dark)),
+                )
+            })
             // The buttons sit above the poster, not clipped to its edges.
             .children(actions.map(|actions| {
                 deferred(div().absolute().top_0().left_0().w(px(width)).h(px(height)).child(actions)).with_priority(1)
@@ -1194,7 +1428,7 @@ fn marquee_offset(t: f32) -> f32 {
     }
 }
 /// Labels for the recency groups (see `recency_groups`).
-const GROUP_NAMES: [&str; 3] = ["Played in the last week", "Played in the last month", "Everything else"];
+const GROUP_NAMES: [&str; 4] = ["Pinned", "Played in the last week", "Played in the last month", "Everything else"];
 
 /// How much of a tile's width an icon (rather than cover art) takes up.
 const ICON_SHARE: f32 = 0.6;
@@ -1246,7 +1480,7 @@ fn default_window_size(cx: &App) -> gpui_kit::Size<Pixels> {
     let width = GRID_MARGIN_X * 2. + grid_width(COLUMNS, tile);
     let row = tile * COVER_ASPECT + LABEL_HEIGHT;
     let height = TITLE_BAR_HEIGHT
-        + TOOLBAR_HEIGHT
+        + 2. * TOOLBAR_HEIGHT
         + GRID_PADDING
         + GROUPS * HEADING_HEIGHT
         + (GROUPS - 0.5) * row
@@ -1324,11 +1558,54 @@ fn launcher_glyph(name: &str, icon: Option<PathBuf>, muted: Hsla) -> AnyElement 
 /// A launcher button's size, and its icon's.
 const LAUNCHER_SIZE: f32 = 36.;
 const LAUNCHER_ICON: f32 = 26.;
-/// The bar under the title bar.
+/// The bar under the title bar, and the bar at the bottom.
 const TOOLBAR_HEIGHT: f32 = 48.;
 
 /// Tooltips show after this long (the UI kit's buttons wait half a second).
 const TOOLTIP_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// How often to look for clicks on the tray icon.
+const TRAY_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// The window's native handle.
+fn native_window(window: &Window) -> Option<isize> {
+    match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(handle)) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+/// Hides the window (the app keeps running in the tray).
+fn hide_window(hwnd: Option<isize>) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            let _ = ShowWindow(HWND(hwnd as _), SW_HIDE);
+        }
+    }
+}
+
+/// Shows the window again (as it was, if it was minimised) and brings it to the front.
+fn show_window(hwnd: Option<isize>) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow};
+    let Some(hwnd) = hwnd else { return };
+    let hwnd = HWND(hwnd as _);
+    unsafe {
+        let _ = ShowWindow(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// A plain Windows message box (for when the window may be hidden).
+fn message_box(title: &str, text: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
+    use windows::core::HSTRING;
+    unsafe {
+        MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(title), MB_OK | MB_ICONINFORMATION);
+    }
+}
 
 /// Wraps an element with a tooltip that shows after `TOOLTIP_DELAY`.
 fn quick_tooltip(id: &'static str, text: &'static str, child: impl IntoElement) -> Stateful<Div> {
@@ -1424,6 +1701,30 @@ fn size_pill(text: String, dark: bool) -> Div {
 const SIZE_PILL_HEIGHT: f32 = 22.;
 const SIZE_PILL_INSET: f32 = 10.;
 const SIZE_PILL_GAP: f32 = 10.;
+
+/// A pinned game's mark in the top right corner, in the size pill's style.
+fn pin_badge(dark: bool) -> Div {
+    let shade = |l: f32| gpui_kit::hsla(240. / 360., 0.06, l, 1.);
+    let (fill, ink, edge) = if dark {
+        (shade(0.16), gpui_kit::white(), shade(0.36))
+    } else {
+        (gpui_kit::white(), shade(0.15), shade(0.85))
+    };
+    div()
+        .size(px(SIZE_PILL_HEIGHT))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(fill)
+        .border_1()
+        .border_color(edge)
+        .text_color(ink)
+        .child(Icon::empty().path("mulch/pin-filled.svg").size(px(SIZE_PILL_HEIGHT * 0.58)))
+}
+/// The pin button's size, and its distance (and the pin mark's) from the poster's corner.
+const PIN_BUTTON: f32 = 34.;
+const PIN_INSET: f32 = 8.;
 
 /// A button's slot (only the button itself takes the mouse).
 fn glass_slot(size: f32, button: impl IntoElement) -> Div {
@@ -1604,6 +1905,7 @@ impl Render for MulchApp {
         let layout = grid_layout(&self.recency_groups(), f32::from(viewport.width) - GRID_MARGIN_X * 2.);
         let title_bar = self.title_bar(cx);
         let toolbar = self.toolbar(cx);
+        let bottom_bar = self.bottom_bar(cx);
         // Rows built explicitly (rather than by wrapping) so each group starts a new row.
         let mut tiles: Vec<AnyElement> =
             self.games.iter().enumerate().map(|(ix, game)| self.tile(ix, game, &layout, window, cx)).collect();
@@ -1643,42 +1945,49 @@ impl Render for MulchApp {
 
         let add_panel = self.add_panel.as_ref().map(|panel| self.add_panel(panel, cx));
 
-        v_flex().relative().size_full().children(add_panel).child(title_bar).child(toolbar).child(
-            div()
-                .id("library")
-                .flex_1()
-                .overflow_y_scroll()
-                .pt(px(GRID_PADDING))
-                .pb(px(GRID_PADDING))
-                .px(px(GRID_MARGIN_X))
-                // Played in the last week, then the last month, then the rest.
-                // The grid is centred (exactly, given the window's snapped widths).
-                .flex()
-                .items_start()
-                .justify_center()
-                .when(empty, |this| {
-                    this.child(
+        v_flex()
+            .relative()
+            .size_full()
+            .children(add_panel)
+            .child(title_bar)
+            .child(toolbar)
+            .child(
+                div()
+                    .id("library")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .pt(px(GRID_PADDING))
+                    .pb(px(GRID_PADDING))
+                    .px(px(GRID_MARGIN_X))
+                    // Played in the last week, then the last month, then the rest.
+                    // The grid is centred (exactly, given the window's snapped widths).
+                    .flex()
+                    .items_start()
+                    .justify_center()
+                    .when(empty, |this| {
+                        this.child(
+                            v_flex()
+                                .size_full()
+                                .items_center()
+                                .justify_center()
+                                .gap_2()
+                                .child(div().text_lg().child("No games found yet"))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Install a game with any launcher, or use Add game manually."),
+                                ),
+                        )
+                    })
+                    .child(
                         v_flex()
-                            .size_full()
-                            .items_center()
-                            .justify_center()
-                            .gap_2()
-                            .child(div().text_lg().child("No games found yet"))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Install a game with any launcher, or use Add game manually."),
-                            ),
-                    )
-                })
-                .child(
-                    v_flex()
-                        .flex_shrink_0()
-                        .w(px(grid_width(layout.columns, layout.tile_width)))
-                        .gap(px(GRID_GAP))
-                        .children(sections),
-                ),
-        )
+                            .flex_shrink_0()
+                            .w(px(grid_width(layout.columns, layout.tile_width)))
+                            .gap(px(GRID_GAP))
+                            .children(sections),
+                    ),
+            )
+            .children(bottom_bar)
     }
 }

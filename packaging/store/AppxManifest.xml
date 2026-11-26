@@ -6,7 +6,8 @@
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  IgnorableNamespaces="uap rescap">
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  IgnorableNamespaces="uap rescap desktop">
   <Identity Name="{{NAME}}" Publisher="{{PUBLISHER}}" Version="{{VERSION}}" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>MulchLauncher</DisplayName>
@@ -29,6 +30,13 @@
         Square44x44Logo="Assets\Square44x44Logo.png">
         <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />
       </uap:VisualElements>
+      <Extensions>
+        <!-- "Start with Windows", off until the user turns it on (in the tray
+             menu). It starts in the tray, to keep pinned games up to date. -->
+        <desktop:Extension Category="windows.startupTask" Executable="MulchLauncher.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="MulchLauncherStartup" Enabled="false" DisplayName="MulchLauncher" />
+        </desktop:Extension>
+      </Extensions>
     </Application>
   </Applications>
   <Capabilities>

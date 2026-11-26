@@ -1,4 +1,45 @@
-# Nudge updates — plan (not implemented yet)
+# Nudge updates — plan
+
+## Done: pinned games (local)
+
+- Pin a game from the pin button on its poster. Pinned games show first.
+- While MulchLauncher runs (also in the tray), `src/updates.rs` checks each
+  pinned game every minute:
+  - Steam: sets "High priority" (`AutoUpdateBehavior` = 2) and keeps Steam
+    running with `-silent`. To write the setting, it closes Steam, but only
+    when no Steam game runs, and at most once each 10 minutes. Unpinning puts
+    back the earlier value (`steam-auto-update.json`).
+  - Epic, EA, Ubisoft, GOG, Battle.net and Rockstar: keeps the launcher
+    running and minimises its windows. The launcher updates the game.
+  - Epic: if the game's own "Auto update" is off
+    (`<namespace>:<item>:<app>_AutoUpdate=False` in
+    `%LOCALAPPDATA%\EpicGamesLauncher\Saved\Config\WindowsEditor\GameUserSettings.ini`),
+    it turns it on while Epic is closed. Unpinning turns it off again
+    (`epic-auto-update.json`).
+  - Xbox: the Microsoft Store updates it.
+- Closing the window keeps the app in the tray. The tray menu has "Start with
+  Windows" (a Store startup task, off by default).
+
+## Tested and rejected: pressing "Update" with UI Automation
+
+Tested in November 2026 on the installed launchers:
+
+| Launcher | What UI Automation sees |
+|---|---|
+| Epic | Only the window (`UnrealWindow`). Epic draws its pages itself. |
+| Battle.net | Only an empty "Chrome Legacy Window" pane. CEF keeps accessibility off. `--force-renderer-accessibility` does not reach its page processes. |
+| EA app | Only the title bar buttons. |
+| Ubisoft Connect, Rockstar | Nothing (start-up windows only). |
+
+No launcher shows its game buttons to UI Automation. Thus MulchLauncher
+cannot press "Update" without moving the real mouse. Instead, it uses each
+launcher's own auto-update setting and keeps the launcher running.
+
+To add for EA, Ubisoft and Battle.net: their per-game auto-update setting.
+Their files have no such value until the user changes it. Find the format
+with a test account before writing code for it.
+
+The rest of this plan is not done yet.
 
 **Goal:** you get one free evening. When you sit down, the game is already
 updated. A "nudge" tells your PC to update one game, or every game, ahead of

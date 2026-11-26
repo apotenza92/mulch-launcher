@@ -109,3 +109,91 @@ fn scan() -> Vec<Game> {
     }
     games
 }
+
+/// Each installed game's "Auto update" setting (in the game's Manage
+/// window in Epic). Epic keeps it in `GameUserSettings.ini` as
+/// `<namespace>:<catalog item>:<app>_AutoUpdate=True|False`, one line per
+/// signed-in account, and writes the file back while it runs: change it only
+/// while Epic is closed. A game with no line updates automatically.
+pub mod updates {
+    use super::{Manifest, manifests_dir};
+    use std::fs;
+    use std::io;
+    use std::path::PathBuf;
+
+    fn settings_file() -> Option<PathBuf> {
+        let saved = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"EpicGamesLauncher\Saved\Config");
+        ["WindowsEditor", "Windows"]
+            .iter()
+            .map(|dir| saved.join(dir).join("GameUserSettings.ini"))
+            .find(|p| p.is_file())
+    }
+
+    /// `<namespace>:<catalog item>:<app>_AutoUpdate` for an installed game.
+    fn key(app_name: &str) -> Option<String> {
+        let dir = manifests_dir()?;
+        fs::read_dir(dir).ok()?.filter_map(Result::ok).find_map(|entry| {
+            let manifest: Manifest = serde_json::from_str(&fs::read_to_string(entry.path()).ok()?).ok()?;
+            (manifest.app_name == app_name)
+                .then(|| format!("{}:{}:{}_AutoUpdate", manifest.catalog_namespace, manifest.catalog_item_id, app_name))
+        })
+    }
+
+    /// Whether Epic's auto update is off for the game (for any account).
+    pub fn is_off(app_name: &str) -> bool {
+        let (Some(key), Some(file)) = (key(app_name), settings_file()) else { return false };
+        fs::read_to_string(file).is_ok_and(|text| values(&text, &key).iter().any(|on| !on))
+    }
+
+    /// Turns the game's auto update on or off (only while Epic is closed).
+    pub fn set(app_name: &str, on: bool) -> io::Result<()> {
+        let key = key(app_name).ok_or_else(|| io::Error::other("no Epic manifest for the game"))?;
+        let file = settings_file().ok_or_else(|| io::Error::other("no Epic settings file"))?;
+        let text = fs::read_to_string(&file)?;
+        let changed = with_value(&text, &key, on);
+        if changed != text {
+            fs::write(file, changed)?;
+        }
+        Ok(())
+    }
+
+    fn values(text: &str, key: &str) -> Vec<bool> {
+        text.lines()
+            .filter_map(|line| line.trim().split_once('='))
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.trim().eq_ignore_ascii_case("true"))
+            .collect()
+    }
+
+    /// `text` with every `key=` line set to `on`, keeping everything else.
+    fn with_value(text: &str, key: &str, on: bool) -> String {
+        text.split_inclusive('\n')
+            .map(|line| {
+                let body = line.trim_end_matches(['\r', '\n']);
+                match body.split_once('=') {
+                    Some((k, _)) if k.trim().eq_ignore_ascii_case(key) => {
+                        format!("{k}={}{}", if on { "True" } else { "False" }, &line[body.len()..])
+                    }
+                    _ => line.to_string(),
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const KEY: &str = "ns:item:Sugar_AutoUpdate";
+        const INI: &str = "[acc_Settings]\r\nns:item:Sugar_AutoUpdate=False\r\nAllow_RetryCanceledUpdates=False\r\n";
+
+        #[test]
+        fn reads_and_turns_on_auto_update() {
+            assert_eq!(values(INI, KEY), vec![false]);
+            let on = with_value(INI, KEY, true);
+            assert_eq!(on, INI.replace("Sugar_AutoUpdate=False", "Sugar_AutoUpdate=True"));
+            assert_eq!(values(&on, KEY), vec![true]);
+            assert_eq!(with_value(&on, KEY, false), INI);
+        }
+    }
+}

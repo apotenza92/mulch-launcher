@@ -108,6 +108,11 @@ pub fn running_games(games: &[Game]) -> Vec<String> {
 
 /// Full executable paths of running processes (those we're allowed to query).
 fn process_paths() -> Vec<String> {
+    processes().into_iter().map(|(_, path)| path).collect()
+}
+
+/// Each running process (that we're allowed to query): its id and full executable path.
+pub fn processes() -> Vec<(u32, String)> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -129,7 +134,7 @@ fn process_paths() -> Vec<String> {
                     if QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut len)
                         .is_ok()
                     {
-                        paths.push(String::from_utf16_lossy(&buffer[..len as usize]));
+                        paths.push((entry.th32ProcessID, String::from_utf16_lossy(&buffer[..len as usize])));
                     }
                     let _ = CloseHandle(process);
                 }

@@ -33,6 +33,9 @@ pub struct Settings {
     /// added: set on first run, cleared once they're added, so quitting
     /// before then tries again next time.
     pub add_found_games: bool,
+    /// Pinned games (by id), in the order they were pinned: shown first and
+    /// kept up to date while MulchLauncher runs.
+    pub pinned: Vec<String>,
 }
 
 fn path() -> Option<PathBuf> {

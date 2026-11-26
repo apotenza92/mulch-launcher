@@ -1,6 +1,7 @@
 // No console window for the app itself in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod assets;
+mod background;
 mod ui;
 mod window_size;
 
@@ -49,8 +50,12 @@ fn main() {
             install::adopt_legacy_data(&data, false);
         }
     }
+    // One copy at a time: starting it again shows the copy in the tray.
+    if !background::claim_single_instance() {
+        return;
+    }
     mulch_launcher::trace::mark("main done");
-    ui::run();
+    ui::run(background::started_by_windows());
 }
 
 /// `MulchLauncher --scan`: prints everything found and how long it took.
