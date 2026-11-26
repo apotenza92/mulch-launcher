@@ -1984,7 +1984,7 @@ fn open_restart_prompt(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let text = format!("For MulchLauncher to auto update {game}, it needs to restart {launcher}.");
+    let text = format!("MulchLauncher needs to restart {launcher} so that {game} updates in the background as soon as an update comes out.");
     let title = SharedString::from(format!("Restart {launcher}?"));
     let ok = SharedString::from(format!("Restart {launcher}"));
     let text = SharedString::from(text);
