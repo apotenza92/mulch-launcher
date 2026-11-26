@@ -1984,13 +1984,7 @@ fn open_restart_prompt(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let mut text = format!(
-        "Auto update is off for {game} in {launcher}. MulchLauncher can turn it on, but only while {launcher} is          closed. {launcher} will close and then start again in the background."
-    );
-    match platform {
-        Platform::Epic => text.push_str(" Epic only hides in the tray, so MulchLauncher closes it by force."),
-        _ => text.push_str(&format!(" If {launcher} downloads something, wait until it is done.")),
-    }
+    let text = format!("For MulchLauncher to auto update {game}, it needs to restart {launcher}.");
     let title = SharedString::from(format!("Restart {launcher}?"));
     let ok = SharedString::from(format!("Restart {launcher}"));
     let text = SharedString::from(text);
