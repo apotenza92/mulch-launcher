@@ -6,7 +6,7 @@
 //!   has not started.
 //! - Starting an update ([`start_update`]) is not tested. Microsoft says the
 //!   class is for its own apps, so the call can fail with "access denied".
-//!   MulchLauncher calls it only when `store_updates` is on in its settings.
+//!   MulchLauncher calls it unless `skip_store_updates` is on in its settings.
 
 use crate::install_control::{AppInstallItem, AppInstallManager, AppInstallState};
 use std::time::{Duration, Instant};
@@ -56,7 +56,8 @@ const ANSWER_WAIT: Duration = Duration::from_secs(30);
 /// item for the game afterwards (none: no update). Waits up to 30 seconds
 /// for the Store's answer: call it off the UI thread.
 ///
-/// Not tested yet. Call it only when the user turned on `store_updates`.
+/// The Store accepted this call from an unpackaged desktop app (tested on
+/// 2026-11-26 with no pending update). A real download is not tested yet.
 pub fn start_update(family_name: &str) -> Result<bool, StartError> {
     crate::init_winrt();
     let manager = AppInstallManager::new().map_err(|e| error(e.code()))?;

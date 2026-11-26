@@ -394,7 +394,7 @@ impl MulchApp {
         // The pinned ids too: a pinned game missing from this scan keeps its settings.
         let pinned_ids = self.settings.pinned.clone();
         let launchers = self.launchers.clone();
-        let store_updates = self.settings.store_updates;
+        let store_updates = !self.settings.skip_store_updates;
         self.checking_updates = true;
         let updater = self.updater.clone();
         cx.spawn(async move |this, cx| {

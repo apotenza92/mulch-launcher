@@ -26,8 +26,8 @@
 //! - The status comes from each launcher's files, logs and public version
 //!   lists (see each crate's `updates` module).
 //! - Xbox games: the Microsoft Store updates them. Its install queue shows
-//!   their progress. Asking it to update a game now is off by default
-//!   (`store_updates` in the settings), because it is not tested.
+//!   their progress. MulchLauncher also asks it to update a pinned game now
+//!   (`skip_store_updates` in the settings turns it off).
 //!
 //! A pass ([`Updater::check`]) blocks (closing Steam can take a minute), so
 //! run it off the UI thread. Network requests run on threads of their own.

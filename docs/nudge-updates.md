@@ -95,9 +95,11 @@
   launcher writes this table when it starts, so the tooltip says "at the
   last Rockstar Games start". No settings change.
 - Xbox: the Microsoft Store updates it. Its install queue
-  (`AppInstallManager.AppInstallItems`) shows the progress. The setting
-  `store_updates` in `settings.json` (off by default, not tested) also asks
-  the Store to update the game every 6 hours
+  (`AppInstallManager.AppInstallItems`) shows the progress. MulchLauncher
+  also asks the Store to update the game every 6 hours (turn this off with
+  `skip_store_updates` in `settings.json`). A test on 2026-11-26 showed that
+  the Store accepts this call from a desktop app with no special capability.
+  A real download was not seen, because no update was pending
   (`UpdateAppByPackageFamilyNameAsync`, with a 30 s limit for the answer).
   It restarts an item only when it is ready to download, never one that
   the user, a metered network or a low battery paused. If the Store answers
