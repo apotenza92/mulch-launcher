@@ -170,6 +170,9 @@ const EPIC_GAME_QUIET: Duration = Duration::from_secs(5 * 60);
 const EPIC_EXIT_WAIT: Duration = Duration::from_secs(30);
 /// After Epic didn't close, no restart is tried for this long.
 const EPIC_GIVE_UP: Duration = Duration::from_secs(6 * 60 * 60);
+/// How long a launcher that the user restarts gets to close, first when
+/// asked and then when forced.
+const LAUNCHER_CLOSE_WAIT: Duration = Duration::from_secs(15);
 /// Epic's program, as `taskkill` names it.
 const EPIC_PROCESS: &str = "EpicGamesLauncher.exe";
 /// Public version lists are asked again after this long.
@@ -686,6 +689,49 @@ impl Updater {
         true
     }
 
+    /// The user asked to restart the launcher for `platform`, so that its
+    /// auto update can be turned on (only possible while it is closed).
+    /// Refuses while one of its `games` runs, or while Epic downloads. Closes
+    /// the launcher (by force if it doesn't close), then does one pass, which
+    /// turns the setting on and starts the launcher again.
+    pub fn restart_launcher(
+        &mut self,
+        platform: Platform,
+        games: &[Game],
+        pinned: &[Game],
+        pinned_ids: &[String],
+        launchers: &[Launcher],
+    ) -> Result<HashMap<String, Status>, String> {
+        if !matches!(platform, Platform::Epic | Platform::Ubisoft) {
+            return Err("MulchLauncher can't change this launcher's settings".into());
+        }
+        let exe = launcher_exe(launchers, platform).ok_or("its program wasn't found")?;
+        let table = mulch_history::process_table().ok_or("the running programs can't be listed")?;
+        let epic = mulch_epic::updates::Snapshot::load();
+        let names = if platform == Platform::Epic { epic.launch_programs() } else { Vec::new() };
+        for game in games.iter().filter(|g| g.platform == platform) {
+            let mut dirs = game.process_dirs.clone();
+            dirs.extend(game.install_dir.clone());
+            if game_runs(Some(&table), &dirs, &names) {
+                return Err(format!("{} is running. Close it, then try again", game.name));
+            }
+        }
+        if platform == Platform::Epic && epic.any_updating() {
+            return Err("Epic is downloading. Try again when the download is done".into());
+        }
+        mulch_launcher_trace(&format!("closing the launcher for {platform:?}, as the user asked"));
+        if !close_launcher(platform, &exe) {
+            return Err("it didn't close".into());
+        }
+        // Start it again in this pass, and don't restart Epic again for this pin.
+        self.launches.remove(&exe);
+        if platform == Platform::Epic {
+            self.last_epic_restart = Some(Instant::now());
+            self.epic_restart_due = false;
+        }
+        Ok(self.check(pinned, pinned_ids, launchers))
+    }
+
     /// Notes the pinned Epic ids, and that a restart is due when one is new.
     /// Ids, not scanned games: a pinned game that a scan missed and then
     /// finds again is not a new pin.
@@ -749,6 +795,35 @@ fn close_epic() -> bool {
         std::thread::sleep(Duration::from_secs(1));
     }
     launcher_closed_now(Platform::Epic, None)
+}
+
+/// Closes the launcher for `platform`, as the user asked: first as its
+/// window's close button does, then (Epic only hides in the tray) by force,
+/// with the programs that it started. Returns whether it closed.
+fn close_launcher(platform: Platform, exe: &Path) -> bool {
+    let programs: Vec<&str> = launcher_programs(platform).iter().chain(settings_writers(platform)).copied().collect();
+    let closed = || launcher_closed_now(platform, Some(exe));
+    let wait = |how_long: Duration| {
+        let started = Instant::now();
+        while started.elapsed() < how_long {
+            if closed() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        closed()
+    };
+    for program in &programs {
+        let _ = hidden_command("taskkill").args(["/IM", program]).status();
+    }
+    if wait(LAUNCHER_CLOSE_WAIT) {
+        return true;
+    }
+    mulch_launcher_trace("the launcher didn't close when asked: closing it by force");
+    for program in &programs {
+        let _ = hidden_command("taskkill").args(["/F", "/T", "/IM", program]).status();
+    }
+    wait(LAUNCHER_CLOSE_WAIT)
 }
 
 /// A console program that shows no window.

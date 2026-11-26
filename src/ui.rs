@@ -126,6 +126,12 @@ struct MulchApp {
     /// An update check is running, and another was asked for meanwhile.
     checking_updates: bool,
     recheck_updates: bool,
+    /// Games just pinned, until their first status: if their launcher must
+    /// restart to turn on auto update, the user is asked.
+    just_pinned: HashSet<String>,
+    /// Ask the user to restart a launcher (game name, launcher name, platform)
+    /// at the next frame.
+    restart_prompt: Option<(String, &'static str, Platform)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -164,6 +170,8 @@ impl MulchApp {
             updater: Arc::default(),
             checking_updates: false,
             recheck_updates: false,
+            just_pinned: HashSet::new(),
+            restart_prompt: None,
             hwnd: native_window(window),
             size_hook_installed: false,
             sized_icons: HashMap::new(),
@@ -318,9 +326,11 @@ impl MulchApp {
         if let Some(ix) = self.settings.pinned.iter().position(|id| *id == game.id) {
             self.settings.pinned.remove(ix);
             self.update_status.remove(&game.id);
+            self.just_pinned.remove(&game.id);
         } else {
             self.settings.pinned.push(game.id.clone());
             self.update_status.insert(game.id.clone(), Status::Checking);
+            self.just_pinned.insert(game.id.clone());
         }
         self.settings.save();
         self.sort_games();
@@ -416,6 +426,7 @@ impl MulchApp {
                 for (id, status) in &app.update_status {
                     mulch_launcher::trace::mark(&format!("status {id}: {}", status.label()));
                 }
+                app.ask_to_restart_launchers();
                 if let Some(tray) = &app.tray {
                     tray.set_tooltip(&app.tray_tooltip());
                 }
@@ -430,6 +441,66 @@ impl MulchApp {
     }
 
     /// The tray icon's tooltip: the app's name and any pinned game updating.
+    /// For each game just pinned that has its first status: if its launcher's
+    /// auto update is off, and MulchLauncher can turn it on only while that
+    /// launcher is closed, asks the user to restart the launcher.
+    fn ask_to_restart_launchers(&mut self) {
+        let answered: Vec<String> =
+            self.just_pinned.iter().filter(|id| self.update_status.contains_key(*id)).cloned().collect();
+        for id in answered {
+            self.just_pinned.remove(&id);
+            let Some(&Status::AutoUpdateOff(launcher)) = self.update_status.get(&id) else { continue };
+            let Some(game) = self.games.iter().find(|g| g.id == id) else { continue };
+            if matches!(game.platform, Platform::Epic | Platform::Ubisoft) && self.restart_prompt.is_none() {
+                self.restart_prompt = Some((game.name.clone(), launcher, game.platform));
+            }
+        }
+    }
+
+    /// The user agreed to restart the launcher for `platform`: closes it,
+    /// turns on its auto update and starts it again, off the UI thread.
+    fn restart_launcher(&mut self, platform: Platform, cx: &mut Context<Self>) {
+        let name = self.launchers.iter().find(|l| l.platform == Some(platform)).map_or("the launcher", |l| l.name);
+        let games: Vec<Game> = self.games.iter().filter(|g| g.platform == platform).cloned().collect();
+        let pinned: Vec<Game> = self.games.iter().filter(|g| self.is_pinned(g)).cloned().collect();
+        let pinned_ids = self.settings.pinned.clone();
+        let launchers = self.launchers.clone();
+        for game in games.iter().filter(|g| pinned_ids.contains(&g.id)) {
+            self.update_status.insert(game.id.clone(), Status::StartingLauncher(name));
+        }
+        cx.notify();
+        let updater = self.updater.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let restart = std::panic::AssertUnwindSafe(|| {
+                        let mut updater = updater.lock().unwrap_or_else(|e| e.into_inner());
+                        updater.restart_launcher(platform, &games, &pinned, &pinned_ids, &launchers)
+                    });
+                    std::panic::catch_unwind(restart).unwrap_or_else(|_| Err("an error occurred".into()))
+                })
+                .await;
+            this.update(cx, |app, cx| {
+                match result {
+                    Ok(statuses) => {
+                        app.update_status =
+                            statuses.into_iter().filter(|(id, _)| app.settings.pinned.contains(id)).collect();
+                        if let Some(tray) = &app.tray {
+                            tray.set_tooltip(&app.tray_tooltip());
+                        }
+                    }
+                    Err(why) => {
+                        app.check_updates(cx);
+                        message_box(&format!("Couldn't restart {name}"), &format!("{why}."));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn tray_tooltip(&self) -> String {
         let mut text = APP_NAME.to_string();
         for game in self.games.iter().filter(|g| self.is_pinned(g)) {
@@ -1903,6 +1974,41 @@ fn save_library(games: Vec<Game>) {
     });
 }
 
+/// Asks the user to restart a launcher, so that MulchLauncher can turn on
+/// its auto update for a game just pinned.
+fn open_restart_prompt(
+    app: WeakEntity<MulchApp>,
+    game: String,
+    launcher: &'static str,
+    platform: Platform,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mut text = format!(
+        "Auto update is off for {game} in {launcher}. MulchLauncher can turn it on, but only while {launcher} is          closed. {launcher} will close and then start again in the background."
+    );
+    match platform {
+        Platform::Epic => text.push_str(" Epic only hides in the tray, so MulchLauncher closes it by force."),
+        _ => text.push_str(&format!(" If {launcher} downloads something, wait until it is done.")),
+    }
+    let title = SharedString::from(format!("Restart {launcher}?"));
+    let ok = SharedString::from(format!("Restart {launcher}"));
+    let text = SharedString::from(text);
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let app = app.clone();
+        alert
+            .title(title.clone())
+            .description(text.clone())
+            .ok_text(ok.clone())
+            .cancel_text("Later")
+            .show_cancel(true)
+            .on_ok(move |_, _, cx| {
+                app.update(cx, |app, cx| app.restart_launcher(platform, cx)).ok();
+                true
+            })
+    });
+}
+
 fn run_action(action: &Action, name: &str, window: &mut Window, cx: &mut App) {
     if let Err(err) = launch::run(action) {
         window.push_notification(Notification::error(format!("Couldn't start {name}: {err}")), cx);
@@ -1912,6 +2018,11 @@ fn run_action(action: &Action, name: &str, window: &mut Window, cx: &mut App) {
 impl Render for MulchApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         mulch_launcher::trace::mark("render");
+        if let Some((game, launcher, platform)) = self.restart_prompt.take() {
+            let app = cx.entity().downgrade();
+            // Not while the window is drawn: the dialog belongs to its root.
+            window.defer(cx, move |window, cx| open_restart_prompt(app, game, launcher, platform, window, cx));
+        }
         self.update_min_width(window, cx);
         let viewport = window.viewport_size();
         let layout = grid_layout(&self.recency_groups(), f32::from(viewport.width) - GRID_MARGIN_X * 2.);
