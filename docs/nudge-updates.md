@@ -99,7 +99,9 @@
   also asks the Store to update the game every 6 hours (turn this off with
   `skip_store_updates` in `settings.json`). A test on 2026-11-26 showed that
   the Store accepts this call from a desktop app with no special capability.
-  A real download was not seen, because no update was pending
+  In a second test on the same day, pinning Microsoft Solitaire Collection
+  updated it from 4.27.9181.0 to 4.28.11180.0 (dev build, not packaged). A
+  packaged Store build is not tested yet
   (`UpdateAppByPackageFamilyNameAsync`, with a 30 s limit for the answer).
   It restarts an item only when it is ready to download, never one that
   the user, a metered network or a low battery paused. If the Store answers

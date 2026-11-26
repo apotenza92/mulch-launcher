@@ -57,7 +57,7 @@ const ANSWER_WAIT: Duration = Duration::from_secs(30);
 /// for the Store's answer: call it off the UI thread.
 ///
 /// The Store accepted this call from an unpackaged desktop app (tested on
-/// 2026-11-26 with no pending update). A real download is not tested yet.
+/// 2026-11-26): it updated Microsoft Solitaire Collection 4.27 → 4.28.
 pub fn start_update(family_name: &str) -> Result<bool, StartError> {
     crate::init_winrt();
     let manager = AppInstallManager::new().map_err(|e| error(e.code()))?;
