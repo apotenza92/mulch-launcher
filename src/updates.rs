@@ -13,9 +13,9 @@
 //!   see, so nothing here can press their buttons. Instead:
 //!   - Epic: while Epic is closed, a pinned game's own "Auto update" is
 //!     turned on, and so are Epic's retry of cancelled updates and its
-//!     switch for all games (`epic-auto-update.json`). Epic checks for
-//!     updates when it starts, so it is restarted once after a game is
-//!     pinned, only while no Epic game runs and no Epic window is open.
+//!     switch for all games (`epic-auto-update.json`). Epic only hides in
+//!     the tray when asked to close, so the user restarts it from a prompt
+//!     (see [`Updater::restart_launcher`]).
 //!   - Battle.net: the code that turns on a game's `AutoUpdate` is off
 //!     ([`BATTLENET_SETTINGS_WRITES`]) until its value format is verified.
 //!   - Ubisoft: its `autoPatching` switch is turned on while Ubisoft Connect
@@ -161,14 +161,6 @@ const MINIMISE_FOR: Duration = Duration::from_secs(90);
 const MINIMISE_PROCESS_REFRESH: Duration = Duration::from_secs(2);
 /// A Steam write that failed, or that Steam undid, gets no Steam restart for this long.
 const STEAM_WRITE_BACK_OFF: Duration = Duration::from_secs(6 * 60 * 60);
-/// Epic is restarted at most this often.
-const EPIC_RESTART_GAP: Duration = Duration::from_secs(10 * 60);
-/// No Epic restart this soon after an Epic game was seen running.
-const EPIC_GAME_QUIET: Duration = Duration::from_secs(5 * 60);
-/// How long Epic gets to close.
-const EPIC_EXIT_WAIT: Duration = Duration::from_secs(30);
-/// After Epic didn't close, no restart is tried for this long.
-const EPIC_GIVE_UP: Duration = Duration::from_secs(6 * 60 * 60);
 /// How long a launcher that the user restarts gets to close, first when
 /// asked and then when forced.
 const LAUNCHER_CLOSE_WAIT: Duration = Duration::from_secs(15);
@@ -265,15 +257,6 @@ pub struct Updater {
     quiet: Quiet,
     /// The other launchers started from here, by their program.
     launches: HashMap<PathBuf, Launch>,
-    /// Pinned Epic games at the last pass (`None` before the first pass).
-    epic_seen: Option<BTreeSet<String>>,
-    /// A game was pinned since: restart Epic once, so that it checks for updates.
-    epic_restart_due: bool,
-    last_epic_restart: Option<Instant>,
-    /// Epic didn't close when asked: no restart until then.
-    epic_blocked_until: Option<Instant>,
-    /// When a program from an Epic game's folder was last seen running.
-    epic_game_seen: Option<Instant>,
     /// Newest Battle.net builds, by region and product.
     battlenet_builds: Remote<mulch_battlenet::updates::Latest>,
     /// Public main-branch GOG builds, newest first, by product id.
@@ -299,7 +282,7 @@ impl Updater {
     /// settings: nothing is raised or put back for it.
     pub fn check(&mut self, pinned: &[Game], pinned_ids: &[String], launchers: &[Launcher]) -> HashMap<String, Status> {
         let mut statuses = HashMap::new();
-        let mut table = mulch_history::process_table();
+        let table = mulch_history::process_table();
         let epic = mulch_epic::updates::Snapshot::load();
         let may_start = self.may_start(pinned, table.as_deref(), &epic);
         let steam_ids: Vec<(&str, &str)> = pinned
@@ -308,9 +291,6 @@ impl Updater {
             .filter_map(|g| Some((g.id.as_str(), g.id.strip_prefix("steam:")?)))
             .collect();
         self.check_steam(&steam_ids, pinned_ids, table.as_deref(), may_start, &mut statuses);
-        if self.check_epic_now(pinned_ids, launchers, table.as_deref(), &epic, may_start) {
-            table = mulch_history::process_table();
-        }
         let pass = Pass {
             off: Off {
                 epic: check_epic(pinned, pinned_ids, launchers, &epic),
@@ -637,54 +617,6 @@ impl Updater {
         }
     }
 
-    /// Epic checks for updates when it starts. Restarts it (in the
-    /// background) once after a game is pinned. Only when no Epic game runs
-    /// or ran in the last 5 minutes, no Epic window is open, and Epic
-    /// updates nothing. Returns whether Epic was closed (it is started again
-    /// later in the pass).
-    fn check_epic_now(
-        &mut self,
-        pinned_ids: &[String],
-        launchers: &[Launcher],
-        table: Option<&[Process]>,
-        epic: &mulch_epic::updates::Snapshot,
-        may_start: bool,
-    ) -> bool {
-        // A path that Windows hides counts by the program's name.
-        if game_runs(table, &epic.install_locations(), &epic.launch_programs()) {
-            self.epic_game_seen = Some(Instant::now());
-        }
-        self.track_epic_pins(pinned_ids);
-        let Some(exe) = launcher_exe(launchers, Platform::Epic) else { return false };
-        let now = Instant::now();
-        let blocked = self.epic_blocked_until.is_some_and(|until| now < until)
-            || self.last_epic_restart.is_some_and(|at| at.elapsed() < EPIC_RESTART_GAP);
-        if !self.epic_restart_due || blocked || table.is_none() || !may_start {
-            return false;
-        }
-        if !launcher_running(table, Platform::Epic, None, false) {
-            // Epic is closed: it checks when it is started (later in this pass).
-            self.epic_restart_due = false;
-            return false;
-        }
-        let game_lately = self.epic_game_seen.is_some_and(|at| at.elapsed() < EPIC_GAME_QUIET);
-        if game_lately || epic.any_updating() || has_open_window(table, Platform::Epic) {
-            return false;
-        }
-        self.last_epic_restart = Some(now);
-        mulch_launcher_trace("closing Epic, so that it checks for updates when it starts again");
-        // Asked once per pin, whatever the result.
-        self.epic_restart_due = false;
-        if !close_epic() {
-            mulch_launcher_trace("Epic didn't close: no restart for 6 hours");
-            self.epic_blocked_until = Some(Instant::now() + EPIC_GIVE_UP);
-            return false;
-        }
-        // So that keep_running starts it again at once.
-        self.launches.remove(&exe);
-        true
-    }
-
     /// The user asked to restart the launcher for `platform`, so that its
     /// auto update can be turned on (only possible while it is closed).
     /// Refuses while one of its `games` runs, or while Epic downloads. Closes
@@ -719,33 +651,11 @@ impl Updater {
         if !close_launcher(platform, &exe) {
             return Err("it didn't close".into());
         }
-        // Start it again in this pass, and don't restart Epic again for this pin.
+        // Start it again in this pass.
         self.launches.remove(&exe);
-        if platform == Platform::Epic {
-            self.last_epic_restart = Some(Instant::now());
-            self.epic_restart_due = false;
-        }
         Ok(self.check(pinned, pinned_ids, launchers))
     }
 
-    /// Notes the pinned Epic ids, and that a restart is due when one is new.
-    /// Ids, not scanned games: a pinned game that a scan missed and then
-    /// finds again is not a new pin.
-    fn track_epic_pins(&mut self, pinned_ids: &[String]) {
-        let apps: BTreeSet<String> = pinned_ids.iter().filter(|id| id.starts_with("epic:")).cloned().collect();
-        let Some(seen) = &self.epic_seen else {
-            // The first pass: Epic started with Windows or starts now, which is a check.
-            self.epic_seen = Some(apps);
-            return;
-        };
-        if apps.iter().any(|app| !seen.contains(app)) {
-            self.epic_restart_due = true;
-        }
-        if apps.is_empty() {
-            self.epic_restart_due = false;
-        }
-        self.epic_seen = Some(apps);
-    }
 }
 
 /// The keys of a backup (`<key>` for game `<prefix><key>`) whose game is
@@ -777,20 +687,6 @@ struct Off {
     battlenet: Vec<String>,
     /// Ubisoft's switch is for all games.
     ubisoft: bool,
-}
-
-/// Asks Epic to close (as its window's close button does) and waits up to
-/// 30 seconds. Never forces it. Returns whether it closed.
-fn close_epic() -> bool {
-    let _ = hidden_command("taskkill").args(["/IM", EPIC_PROCESS]).status();
-    let started = Instant::now();
-    while started.elapsed() < EPIC_EXIT_WAIT {
-        if launcher_closed_now(Platform::Epic, None) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_secs(1));
-    }
-    launcher_closed_now(Platform::Epic, None)
 }
 
 /// Closes the launcher for `platform`, as the user asked: first as its
@@ -1398,22 +1294,11 @@ mod tests {
     }
 
     #[test]
-    fn a_game_missing_from_the_scan_is_not_unpinned_nor_a_new_pin() {
+    fn a_game_missing_from_the_scan_is_not_unpinned() {
         let backup = BTreeMap::from([("Sugar".to_string(), String::new()), ("Gone".to_string(), String::new())]);
         // "Sugar" is still pinned, though this scan found no game for it.
         let ids = vec!["epic:Sugar".to_string()];
         assert_eq!(unpinned_keys(backup.keys(), &ids, "epic:"), ["Gone"]);
-
-        let mut updater = Updater::default();
-        updater.track_epic_pins(&ids);
-        assert!(!updater.epic_restart_due, "the first pass is no new pin");
-        // The game disappears from the scan and comes back: the ids stay the same.
-        updater.track_epic_pins(&ids);
-        updater.track_epic_pins(&ids);
-        assert!(!updater.epic_restart_due);
-        // A real new pin.
-        updater.track_epic_pins(&["epic:Sugar".to_string(), "epic:Fortnite".to_string()]);
-        assert!(updater.epic_restart_due);
     }
 
     #[test]

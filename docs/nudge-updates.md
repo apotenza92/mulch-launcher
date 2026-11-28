@@ -49,16 +49,18 @@
     (`<namespace>:<item>:<app>_AutoUpdate`).
   - Sets `Allow_RetryCanceledUpdates=True`, and `Allow_AutoUpdate=True` if
     that key is there and is `False`. These go back when no Epic game is pinned.
-  - Restarts Epic once after a new pin, because Epic checks for updates
-    when it starts. Only when no Epic game runs or ran in the last
-    5 minutes, no Epic window is open, and Epic updates nothing. It asks
-    Epic to close (`taskkill /IM`, never `/F`). If Epic still runs after
-    30 s, it gives up and tries no restart for 6 hours.
-  - Tested on 2026-11-26 (Epic 20.3.10): `taskkill /IM` only hides Epic in
-    the tray, so this restart does not occur in practice. The settings above
-    are written only when Epic is fully closed during a check (for example
-    after the user quits it from the tray).
-  - Status "Updating" (best effort, no real update seen yet): the `.item`
+  - `taskkill /IM` only hides Epic in the tray (tested on 2026-11-26, Epic
+    20.3.10). So the settings above are written only when Epic is fully
+    closed: after the user quits it, or from the restart prompt that shows
+    when a game is pinned with its auto update off. The prompt closes Epic
+    by force, only while no Epic game runs and Epic downloads nothing.
+    Tested on 2026-11-28. An earlier automatic restart after each new pin
+    never closed Epic and is removed.
+  - While Epic updates or repairs a game, it moves the game's `.item` into
+    `Manifests\Pending` and marks the install incomplete. Both folders are
+    read, and an incomplete install whose program is on disk stays in the
+    library.
+  - Status "Updating": the `.item`
     file's pending manifest exists, its staging folder changed in the last
     10 minutes, a `DownloadState_<account>.json` names the game, or the
     install is incomplete. The percent is the staging folder size against
