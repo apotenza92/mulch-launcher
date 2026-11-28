@@ -51,7 +51,7 @@ pub fn run(hidden: bool) {
             titlebar: Some(TitlebarOptions { title: Some(APP_NAME.into()), ..TitleBar::title_bar_options() }),
             app_owns_titlebar_drag: true,
             window_background: WindowBackgroundAppearance::Opaque,
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, default_window_size(cx), cx))),
+            window_bounds: Some(WindowBounds::Windowed(default_window_bounds(cx))),
             // The width also grows to fit the bottom bar (see `update_min_width`).
             window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(360.))),
             app_id: Some(APP_NAME.into()),
@@ -1684,8 +1684,6 @@ const GLASS_BUTTON: f32 = GLASS_PLAY_BUTTON * 2. / 3.;
 const GRID_PADDING: f32 = 20.;
 /// Least space either side of the grid (the window snaps to widths where it's exactly this).
 const GRID_MARGIN_X: f32 = 24.;
-/// The title bar's height.
-const TITLE_BAR_HEIGHT: f32 = 34.;
 /// The window is never narrower than this.
 const MIN_WINDOW_WIDTH: f32 = 480.;
 /// Minimise, maximise and close, on the right of the title bar, less its left padding.
@@ -1713,27 +1711,22 @@ fn theme_mode(choice: ThemeChoice, windows: WindowAppearance) -> ThemeMode {
     }
 }
 
-/// Opening size, at the tile size: exactly 6 games across, and tall
-/// enough for the three labelled groups (last week, last month, everything
-/// else) with one row each, the last cut off halfway so it's clear there's
-/// more below. Smaller if the screen is.
-fn default_window_size(cx: &App) -> gpui_kit::Size<Pixels> {
-    let tile = TILE_WIDTH;
-    const COLUMNS: usize = 6;
-    const GROUPS: f32 = 3.;
-    let width = GRID_MARGIN_X * 2. + grid_width(COLUMNS, tile);
-    let row = tile * COVER_ASPECT + LABEL_HEIGHT;
-    let height = TITLE_BAR_HEIGHT
-        + TOOLBAR_HEIGHT
-        + GRID_PADDING
-        + GROUPS * (HEADING_HEIGHT + GRID_GAP)
-        + (GROUPS - 0.5) * row
-        // Between groups: a gap, the line, a gap.
-        + (GROUPS - 1.) * (2. * GRID_GAP + 1.);
-    let screen = cx.primary_display().map(|d| d.bounds().size);
-    let (max_width, max_height) =
-        screen.map(|s| (f32::from(s.width), f32::from(s.height) * 0.95)).unwrap_or((width, height));
-    size(px(width.min(max_width)), px(height.min(max_height)))
+/// Where the window opens: a tall, narrow window, 4 games across and the full
+/// height of the screen's work area (without the taskbar), less a margin at
+/// the top and the bottom, centred across. Smaller if the screen is.
+fn default_window_bounds(cx: &App) -> Bounds<Pixels> {
+    const COLUMNS: usize = 4;
+    /// Space above and below the window.
+    const SCREEN_MARGIN: f32 = 16.;
+    let width = GRID_MARGIN_X * 2. + grid_width(COLUMNS, TILE_WIDTH);
+    let Some(work) = cx.primary_display().map(|d| d.visible_bounds()) else {
+        return Bounds::centered(None, size(px(width), px(900.)), cx);
+    };
+    let (work_x, work_y) = (f32::from(work.origin.x), f32::from(work.origin.y));
+    let (work_width, work_height) = (f32::from(work.size.width), f32::from(work.size.height));
+    let width = width.min(work_width - SCREEN_MARGIN * 2.);
+    let height = work_height - SCREEN_MARGIN * 2.;
+    Bounds::new(point(px(work_x + (work_width - width) / 2.), px(work_y + SCREEN_MARGIN)), size(px(width), px(height)))
 }
 
 /// Cover art fills as much of the tile as it can without cropping. Icons (already trimmed of transparent padding)
