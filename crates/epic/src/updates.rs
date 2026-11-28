@@ -15,7 +15,7 @@
 //! that Epic makes while it updates. Nobody saw these files during a real
 //! update yet, so the state is best effort.
 
-use super::{Manifest, manifests_dir};
+use super::{Manifest, item_files, manifests_dir};
 use mulch_core::files;
 use std::fs;
 use std::io;
@@ -36,13 +36,7 @@ fn settings_file() -> Option<PathBuf> {
 
 /// Every installed app's manifest.
 fn manifests() -> Vec<Manifest> {
-    let Some(dir) = manifests_dir() else { return Vec::new() };
-    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
-    entries
-        .filter_map(Result::ok)
-        .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("item")))
-        .filter_map(|e| serde_json::from_str(&fs::read_to_string(e.path()).ok()?).ok())
-        .collect()
+    item_files().into_iter().filter_map(|path| serde_json::from_str(&fs::read_to_string(path).ok()?).ok()).collect()
 }
 
 /// All `DownloadState_<account>.json` files (Epic's saved download queues), joined.

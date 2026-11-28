@@ -70,16 +70,32 @@ fn manifests_dir() -> Option<PathBuf> {
     [from_registry, fallback].into_iter().flatten().find(|p| p.is_dir())
 }
 
-fn scan() -> Vec<Game> {
+/// Epic's install records (`.item` files). While Epic updates, repairs or
+/// installs a game, it moves the game's record into `Pending`: those count
+/// too. A record in the main folder wins over one in `Pending` with the same name.
+fn item_files() -> Vec<PathBuf> {
     let Some(dir) = manifests_dir() else { return Vec::new() };
-    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    let items = |dir: &std::path::Path| -> Vec<PathBuf> {
+        let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+        entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("item")))
+            .collect()
+    };
+    let mut files = items(&dir);
+    for pending in items(&dir.join("Pending")) {
+        if !files.iter().any(|f| f.file_name() == pending.file_name()) {
+            files.push(pending);
+        }
+    }
+    files
+}
+
+fn scan() -> Vec<Game> {
     let mut games = Vec::new();
 
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("item")) {
-            continue;
-        }
+    for path in item_files() {
         let Ok(text) = fs::read_to_string(&path) else { continue };
         let Ok(manifest) = serde_json::from_str::<Manifest>(&text) else { continue };
 
@@ -96,7 +112,11 @@ fn scan() -> Vec<Game> {
         let is_addon =
             manifest.main_game_app_name.as_deref().is_some_and(|main| !main.is_empty() && main != manifest.app_name);
         let install_dir = registry::clean_path(&manifest.install_location);
-        if !is_game || is_addon || manifest.is_incomplete_install || !install_dir.is_dir() {
+        // Epic also marks a game incomplete while it updates or repairs it: that
+        // game stays (its program is there); a first install does not.
+        let program = (!manifest.launch_executable.is_empty()).then(|| install_dir.join(&manifest.launch_executable));
+        let unfinished = manifest.is_incomplete_install && !program.as_deref().is_some_and(std::path::Path::is_file);
+        if !is_game || is_addon || unfinished || !install_dir.is_dir() {
             continue;
         }
 
