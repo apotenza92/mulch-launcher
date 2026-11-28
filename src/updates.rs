@@ -26,8 +26,7 @@
 //! - The status comes from each launcher's files, logs and public version
 //!   lists (see each crate's `updates` module).
 //! - Xbox games: the Microsoft Store updates them. Its install queue shows
-//!   their progress. MulchLauncher also asks it to update a pinned game now
-//!   (`skip_store_updates` in the settings turns it off).
+//!   their progress. MulchLauncher also asks it to update a pinned game now.
 //!
 //! A pass ([`Updater::check`]) blocks (closing Steam can take a minute), so
 //! run it off the UI thread. Network requests run on threads of their own.
@@ -279,9 +278,6 @@ pub struct Updater {
     battlenet_builds: Remote<mulch_battlenet::updates::Latest>,
     /// Public main-branch GOG builds, newest first, by product id.
     gog_builds: Remote<Vec<String>>,
-    /// Ask the Microsoft Store to update pinned Xbox games now (off by
-    /// default: not tested yet). Set from the settings before each pass.
-    pub store_updates: bool,
     /// The Store refused to update a game for MulchLauncher: don't ask again.
     store_denied: bool,
     /// When the Store was last asked to update each game.
@@ -616,14 +612,14 @@ impl Updater {
             .is_some_and(|latest| info.needs_update(&latest))
     }
 
-    /// The Microsoft Store's queue for an Xbox game. With `store_updates`
-    /// on, also asks the Store to update it now and then.
+    /// The Microsoft Store's queue for an Xbox game. Also asks the Store to
+    /// update it now and then.
     fn store_status(&mut self, game: &Game, table: Option<&[Process]>) -> Status {
         use mulch_xbox::updates::{self as store, StartError, StoreState};
         let Some(family) = game.id.strip_prefix("xbox:") else { return Status::Store };
         let playing = game_runs(table, &game.process_dirs, &xbox_programs(game));
         let asked_lately = self.store_asked.get(family).is_some_and(|at| at.elapsed() < STORE_UPDATE_GAP);
-        if self.store_updates && !self.store_denied && !playing && !asked_lately {
+        if !self.store_denied && !playing && !asked_lately {
             self.store_asked.insert(family.to_string(), Instant::now());
             match store::start_update(family) {
                 Ok(started) => mulch_launcher_trace(&format!("Store update of {family}: item {started}")),

@@ -96,8 +96,7 @@
   last Rockstar Games start". No settings change.
 - Xbox: the Microsoft Store updates it. Its install queue
   (`AppInstallManager.AppInstallItems`) shows the progress. MulchLauncher
-  also asks the Store to update the game every 6 hours (turn this off with
-  `skip_store_updates` in `settings.json`). A test on 2026-11-26 showed that
+  also asks the Store to update the game every 6 hours. A test on 2026-11-26 showed that
   the Store accepts this call from a desktop app with no special capability.
   In a second test on the same day, pinning Microsoft Solitaire Collection
   updated it from 4.27.9181.0 to 4.28.11180.0 (dev build, not packaged). A

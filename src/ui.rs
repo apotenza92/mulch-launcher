@@ -406,7 +406,6 @@ impl MulchApp {
         // The pinned ids too: a pinned game missing from this scan keeps its settings.
         let pinned_ids = self.settings.pinned.clone();
         let launchers = self.launchers.clone();
-        let store_updates = !self.settings.skip_store_updates;
         self.checking_updates = true;
         let updater = self.updater.clone();
         cx.spawn(async move |this, cx| {
@@ -415,7 +414,6 @@ impl MulchApp {
                     // A failed check must never take the app down with it.
                     let check = std::panic::AssertUnwindSafe(|| {
                         let mut updater = updater.lock().unwrap_or_else(|e| e.into_inner());
-                        updater.store_updates = store_updates;
                         updater.check(&pinned, &pinned_ids, &launchers)
                     });
                     std::panic::catch_unwind(check).unwrap_or_default()
@@ -1991,7 +1989,7 @@ fn settings_pages(app: WeakEntity<MulchApp>) -> Vec<setting::SettingPage> {
     fn read(app: &WeakEntity<MulchApp>, cx: &App, f: fn(&MulchApp) -> bool) -> bool {
         app.upgrade().is_some_and(|e| f(e.read(cx)))
     }
-    let (a, b, c, d, e) = (app.clone(), app.clone(), app.clone(), app.clone(), app.clone());
+    let (a, b, c) = (app.clone(), app.clone(), app.clone());
     let start = SettingItem::new(
         "Start with Windows",
         SettingField::switch(
@@ -2029,30 +2027,13 @@ fn settings_pages(app: WeakEntity<MulchApp>) -> Vec<setting::SettingPage> {
                     "dark" => ThemeChoice::Dark,
                     _ => ThemeChoice::System,
                 };
-                d.update(cx, |app, cx| app.set_theme(choice, cx)).ok();
+                app.update(cx, |app, cx| app.set_theme(choice, cx)).ok();
             },
         ),
     );
-    let store = SettingItem::new(
-        "Update pinned Microsoft Store games",
-        SettingField::switch(
-            move |cx| read(&e, cx, |app| !app.settings.skip_store_updates),
-            move |on, cx| {
-                app.update(cx, |app, cx| {
-                    app.settings.skip_store_updates = !on;
-                    app.settings.save();
-                    app.check_updates(cx);
-                    cx.notify();
-                })
-                .ok();
-            },
-        ),
-    )
-    .description("Asks the Microsoft Store to update them as soon as an update comes out");
     vec![
         SettingPage::new("General").group(SettingGroup::new().item(start)),
         SettingPage::new("Appearance").group(SettingGroup::new().item(theme)),
-        SettingPage::new("Updates").group(SettingGroup::new().item(store)),
     ]
 }
 

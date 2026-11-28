@@ -4,9 +4,10 @@
 //! - Reading the queue works from a normal process (tested). The queue
 //!   holds only work in progress: it can't say that an update exists but
 //!   has not started.
-//! - Starting an update ([`start_update`]) is not tested. Microsoft says the
-//!   class is for its own apps, so the call can fail with "access denied".
-//!   MulchLauncher calls it unless `skip_store_updates` is on in its settings.
+//! - Starting an update ([`start_update`]) works from a desktop app, packaged
+//!   or not (tested 2026-11-26 and 2026-11-28). Microsoft says the class is
+//!   for its own apps, so the call can fail with "access denied": then
+//!   MulchLauncher stops asking.
 
 use crate::install_control::{AppInstallItem, AppInstallManager, AppInstallState};
 use std::time::{Duration, Instant};
