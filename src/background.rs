@@ -87,6 +87,18 @@ static SHOW_SIGNAL: OnceLock<isize> = OnceLock::new();
 
 /// Makes this the only running copy. Returns false if another copy runs: it
 /// has been asked to show its window, and this copy must exit.
+/// Keeps the PC from sleeping while MulchLauncher runs (`on`), or lets it
+/// sleep again. The display can still turn off. Call it from the main
+/// thread: Windows keeps the request while the calling thread lives.
+pub fn set_keep_awake(on: bool) {
+    use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+    let flags = if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS };
+    // SAFETY: the call only sets this thread's power request.
+    unsafe {
+        SetThreadExecutionState(flags);
+    }
+}
+
 pub fn claim_single_instance() -> bool {
     unsafe {
         // Kept open (never closed) for as long as the app runs.

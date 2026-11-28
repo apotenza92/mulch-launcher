@@ -2,6 +2,7 @@
 //! by when it was last played, and a bottom bar with Settings, the launchers
 //! and chat apps, and Add a game.
 
+use gpui_kit::base::{Presence, Transition};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::spinner::Spinner;
@@ -208,6 +209,7 @@ impl MulchApp {
             ],
         };
         app.apply_theme(window, cx);
+        background::set_keep_awake(!app.settings.allow_sleep);
         // Closing the window keeps the app in the tray, so pinned games keep
         // updating. Quit from the tray icon.
         if let Some(tray) = &app.tray {
@@ -1243,7 +1245,9 @@ impl MulchApp {
 
     /// "Add game manually": games found on this PC, ticked, plus a file picker
     /// for anything it missed.
-    fn add_panel(&self, panel: &AddPanel, cx: &mut Context<Self>) -> AnyElement {
+    fn add_panel(&self, panel: &AddPanel, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let shown = Presence::new("add-panel", true).transition(motion(cx, true)).sample(window, cx).progress;
+        let rise = f32::from(cx.theme().motion_tokens().distance_medium.to_pixels(window.rem_size())) * (1. - shown);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let body = match &panel.suggestions {
@@ -1293,8 +1297,10 @@ impl MulchApp {
                 .items_center()
                 .justify_center()
                 .bg(with_alpha(gpui_kit::black(), if theme.mode.is_dark() { 0.55 } else { 0.25 }))
+                .opacity(shown)
                 .child(
                     glass_card(cx)
+                        .mt(px(rise))
                         .w(px(540.))
                         .p(px(28.))
                         .flex()
@@ -1367,13 +1373,24 @@ impl MulchApp {
             .into_any_element()
     }
 
-    fn tile(&self, ix: usize, game: &Game, layout: &GridLayout, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn tile(
+        &self,
+        ix: usize,
+        game: &Game,
+        layout: &GridLayout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let (width, height) = (layout.tile_width, layout.tile_width * COVER_ASPECT);
 
         let clicked = game.clone();
         let hovered = self.hovered_tile == Some(ix);
-        // Its buttons show over the poster the moment it's hovered.
-        let actions = hovered.then(|| self.poster_actions(game, (width, height), cx));
+        // Its buttons fade in over the poster when it's hovered, and out after.
+        let reveal = Presence::new(ElementId::Name(format!("actions-{}", game.id).into()), hovered)
+            .transition(motion(cx, hovered))
+            .sample(window, cx);
+        let actions =
+            reveal.should_render().then(|| self.poster_actions(game, (width, height), cx).opacity(reveal.progress));
 
         let theme = cx.theme();
         let poster = div().absolute().top_0().left_0().size_full().rounded(px(TILE_RADIUS)).bg(theme.muted).child(
@@ -1393,7 +1410,7 @@ impl MulchApp {
 
         // The full name shows on hover only when it's cut short.
         // How far a hovered, cut-short name slides to show its end.
-        let overflow = hovered
+        let overflow = (hovered && !cx.reduce_motion())
             .then(|| text_width(&game.name, window, cx) - width)
             .filter(|o| *o > 0.)
             .map(|o| o + MARQUEE_END_ROOM);
@@ -1448,7 +1465,7 @@ impl MulchApp {
             // How a pinned game's update is going, top left. Above the
             // buttons (painted after them), so it shows while hovered too.
             .children(self.update_status.get(&game.id).filter(|s| s.is_busy() && self.is_pinned(game)).map(|status| {
-                let badge = status_badge(&game.id, status, cx.theme().mode.is_dark());
+                let badge = status_badge(&game.id, status, cx.theme().mode.is_dark(), cx.reduce_motion());
                 deferred(div().absolute().top(px(PIN_INSET)).left(px(PIN_INSET)).child(badge)).with_priority(1)
             }))
             .child({
@@ -1468,6 +1485,14 @@ impl MulchApp {
             .h(px(height + LABEL_HEIGHT))
             .into_any_element()
     }
+}
+
+/// The theme's default motion for something that appears (`entering`) or
+/// goes. The kit skips it when Windows' animation effects are off.
+fn motion(cx: &App, entering: bool) -> Transition {
+    let tokens = cx.theme().motion_tokens();
+    let easing = if entering { tokens.easing_enter.clone() } else { tokens.easing_exit.clone() };
+    Transition::new(tokens.duration_fast).easing(easing)
 }
 
 /// A click on a tile this soon after one of its buttons was pressed belongs to the button.
@@ -1788,7 +1813,7 @@ const SIZE_PILL_GAP: f32 = 10.;
 /// A small round badge for a pinned game's update: a pulsing download arrow
 /// while an update waits, a spinner (or the percent) while it updates, a
 /// clock while it waits for the game to close. The tooltip says it in full.
-fn status_badge(game_id: &str, status: &Status, dark: bool) -> Stateful<Div> {
+fn status_badge(game_id: &str, status: &Status, dark: bool, still: bool) -> Stateful<Div> {
     let (fill, ink, edge) = badge_colors(dark);
     let icon = |path: &'static str| Icon::empty().path(path).size(px(CORNER_BADGE * ICON_FILL)).into_any_element();
     let content = match status {
@@ -1797,6 +1822,8 @@ fn status_badge(game_id: &str, status: &Status, dark: bool) -> Stateful<Div> {
         }
         Status::Updating(None) => Spinner::new().xsmall().color(ink).into_any_element(),
         Status::WaitingForGame => icon("mulch/clock.svg"),
+        // No pulse when Windows' animations are off.
+        _ if still => icon("mulch/download.svg"),
         _ => div()
             .child(icon("mulch/download.svg"))
             .with_animation(
@@ -2050,6 +2077,24 @@ fn settings_pages(app: WeakEntity<MulchApp>) -> Vec<setting::SettingPage> {
         .mx(px(FOCUS_RING_SPACE)),
     )
     .description("Keeps pinned games up to date from the tray after you sign in");
+    let (d, e) = (app.clone(), app.clone());
+    let awake = SettingItem::new(
+        "Keep the PC awake",
+        SettingField::switch(
+            move |cx| read(&d, cx, |app| !app.settings.allow_sleep),
+            move |on, cx| {
+                e.update(cx, |app, cx| {
+                    app.settings.allow_sleep = !on;
+                    app.settings.save();
+                    background::set_keep_awake(on);
+                    cx.notify();
+                })
+                .ok();
+            },
+        )
+        .mx(px(FOCUS_RING_SPACE)),
+    )
+    .description("The PC stays awake so pinned games keep updating, but the screen can still turn off");
     let theme = SettingItem::new(
         "Theme",
         SettingField::dropdown(
@@ -2079,7 +2124,7 @@ fn settings_pages(app: WeakEntity<MulchApp>) -> Vec<setting::SettingPage> {
         .mx(px(FOCUS_RING_SPACE)),
     );
     vec![
-        SettingPage::new("General").group(SettingGroup::new().item(start)),
+        SettingPage::new("General").group(SettingGroup::new().item(start).item(awake)),
         SettingPage::new("Appearance").group(SettingGroup::new().item(theme)),
     ]
 }
@@ -2186,7 +2231,7 @@ impl Render for MulchApp {
         }
         let empty = !self.scanning && self.games.is_empty();
 
-        let add_panel = self.add_panel.as_ref().map(|panel| self.add_panel(panel, cx));
+        let add_panel = self.add_panel.as_ref().map(|panel| self.add_panel(panel, window, cx));
 
         v_flex()
             .relative()
