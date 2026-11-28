@@ -134,9 +134,10 @@ struct MulchApp {
     /// Games pinned or unpinned in this run, and the change that moved each:
     /// the tile fades in and rises at its new place.
     moved: HashMap<String, u32>,
-    /// The change that made the "Pinned" section appear (0: none in this
-    /// run), so that it fades in then, and not at start.
-    pinned_since: u32,
+    /// The Pinned bar's sideways scroll.
+    pinned_scroll: ScrollHandle,
+    /// A game just pinned, to scroll into view in the bar.
+    scroll_to_pinned: Option<String>,
     /// Ask the user to restart a launcher (game name, launcher name, platform)
     /// at the next frame.
     restart_prompt: Option<(String, &'static str, Platform)>,
@@ -181,7 +182,8 @@ impl MulchApp {
             just_pinned: HashSet::new(),
             pin_changes: 0,
             moved: HashMap::new(),
-            pinned_since: 0,
+            pinned_scroll: ScrollHandle::new(),
+            scroll_to_pinned: None,
             restart_prompt: None,
             hwnd: native_window(window),
             size_hook_installed: false,
@@ -334,18 +336,94 @@ impl MulchApp {
         self.settings.pinned.contains(&game.id)
     }
 
+    /// The Pinned bar above the library: its heading, then one row of the
+    /// pinned games that scrolls sideways (the mouse wheel scrolls it too), or
+    /// an area to drop games on while none is pinned. A game dropped anywhere
+    /// on it is pinned.
+    fn pinned_bar(&self, tiles: Vec<AnyElement>, layout: &GridLayout, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (border, muted) = (theme.border, theme.muted_foreground);
+        let heading = v_flex()
+            .h(px(HEADING_HEIGHT + PINNED_NOTE_HEIGHT))
+            .justify_center()
+            .items_center()
+            .child(div().text_xl().font_bold().child(GROUP_NAMES[0]))
+            .child(div().h(px(PINNED_NOTE_HEIGHT)).text_sm().whitespace_nowrap().text_color(muted).child(PINNED_NOTE));
+        let body = if tiles.is_empty() {
+            let zone_width = grid_width(layout.columns, layout.tile_width).min(DROP_ZONE_WIDTH);
+            div()
+                .w(px(zone_width))
+                .h(px(DROP_ZONE_HEIGHT))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(TILE_RADIUS))
+                .border_1()
+                .border_dashed()
+                .border_color(border)
+                .text_sm()
+                .text_color(muted)
+                .child(PIN_HINT)
+                .into_any_element()
+        } else {
+            div()
+                .id("pinned-row")
+                .max_w_full()
+                .flex()
+                .items_start()
+                .gap(px(GRID_GAP))
+                .overflow_x_scroll()
+                .track_scroll(&self.pinned_scroll)
+                // A plain mouse wheel scrolls the row sideways.
+                .on_scroll_wheel(cx.listener(|app, event: &ScrollWheelEvent, window, cx| {
+                    let delta = event.delta.pixel_delta(window.line_height());
+                    let max = f32::from(app.pinned_scroll.max_offset().x);
+                    if max <= 0. {
+                        return;
+                    }
+                    let offset = app.pinned_scroll.offset();
+                    let x = (f32::from(offset.x) + f32::from(delta.x) + f32::from(delta.y)).clamp(-max, 0.);
+                    app.pinned_scroll.set_offset(point(px(x), offset.y));
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .children(tiles)
+                .into_any_element()
+        };
+        v_flex()
+            .flex_shrink_0()
+            .pt(px(GRID_PADDING))
+            .pb(px(GRID_GAP))
+            .gap(px(GRID_GAP))
+            .border_b_1()
+            .border_color(border)
+            .drag_over::<DraggedGame>(|style, _, _, cx| style.bg(with_alpha(cx.theme().foreground, 0.06)))
+            .on_drop(cx.listener(|app, dragged: &DraggedGame, _, cx| app.pin_dropped(&dragged.id, cx)))
+            .child(heading)
+            .child(h_flex().px(px(GRID_MARGIN_X)).justify_center().child(body))
+            .into_any_element()
+    }
+
+    /// A game dropped on the Pinned section: pins it (if it isn't already).
+    fn pin_dropped(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.settings.pinned.iter().any(|p| p == id) {
+            return;
+        }
+        if let Some(game) = self.games.iter().find(|g| g.id == id).cloned() {
+            self.toggle_pin(&game, cx);
+        }
+    }
+
     fn toggle_pin(&mut self, game: &Game, cx: &mut Context<Self>) {
         self.pin_changes += 1;
         self.moved.insert(game.id.clone(), self.pin_changes);
-        if self.settings.pinned.is_empty() {
-            self.pinned_since = self.pin_changes;
-        }
         if let Some(ix) = self.settings.pinned.iter().position(|id| *id == game.id) {
             self.settings.pinned.remove(ix);
             self.update_status.remove(&game.id);
             self.just_pinned.remove(&game.id);
         } else {
             self.settings.pinned.push(game.id.clone());
+            self.scroll_to_pinned = Some(game.id.clone());
             self.update_status.insert(game.id.clone(), Status::Checking);
             self.just_pinned.insert(game.id.clone());
         }
@@ -1416,7 +1494,7 @@ impl MulchApp {
                 .sample(window, cx)
                 .progress
         });
-        let rise = f32::from(cx.theme().motion_tokens().distance_short.to_pixels(window.rem_size()));
+        let rise = f32::from(cx.theme().motion_tokens().distance_medium.to_pixels(window.rem_size()));
         let theme = cx.theme();
         let poster = div().absolute().top_0().left_0().size_full().rounded(px(TILE_RADIUS)).bg(theme.muted).child(
             if self.art_pending.contains(&game.id) && !matches!(game.art, Some(Art::Cover(_))) {
@@ -1441,6 +1519,9 @@ impl MulchApp {
             .map(|o| o + MARQUEE_END_ROOM);
         div()
             .id(("game", ix))
+            .on_drag(DraggedGame { id: game.id.clone(), name: game.name.clone() }, |dragged, _, _, cx| {
+                cx.new(|_| dragged.clone())
+            })
             .relative()
             .when_some(arrival, |tile, shown| tile.opacity(shown).top(px(rise * (1. - shown))))
             .w(px(width))
@@ -1521,11 +1602,39 @@ fn motion(cx: &App, entering: bool) -> Transition {
     Transition::new(tokens.duration_fast).easing(easing)
 }
 
+/// A game being dragged (onto the Pinned section), and what follows the pointer.
+#[derive(Clone)]
+struct DraggedGame {
+    id: String,
+    name: String,
+}
+
+impl Render for DraggedGame {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .px_3()
+            .py_1()
+            .rounded_full()
+            .bg(theme.background)
+            .border_1()
+            .border_color(theme.border)
+            .text_sm()
+            .font_medium()
+            .child(self.name.clone())
+    }
+}
+
+/// The empty Pinned section's drop area: its size and its one line.
+const DROP_ZONE_HEIGHT: f32 = 88.;
+const DROP_ZONE_WIDTH: f32 = 560.;
+const PIN_HINT: &str = "Pin a game, or drag one here, to keep it up to date";
+
 /// The theme's default motion for a bigger change: a tile that moves to
 /// another group, or a group that appears.
 fn arrival_motion(cx: &App) -> Transition {
     let tokens = cx.theme().motion_tokens();
-    Transition::new(tokens.duration_normal).easing(tokens.easing_enter.clone())
+    Transition::new(tokens.duration_slow).easing(tokens.easing_enter.clone())
 }
 
 /// A click on a tile this soon after one of its buttons was pressed belongs to the button.
@@ -2209,26 +2318,29 @@ impl Render for MulchApp {
         }
         self.update_min_width(window, cx);
         let viewport = window.viewport_size();
-        let layout = grid_layout(&self.recency_groups(), f32::from(viewport.width) - GRID_MARGIN_X * 2.);
+        // Pinned games sit in a bar of their own above the library (always in
+        // view); the library lays out the rest.
+        let groups = self.recency_groups();
+        let pinned_count = groups[0];
+        let layout = grid_layout(&[0, groups[1], groups[2], groups[3]], f32::from(viewport.width) - GRID_MARGIN_X * 2.);
         let title_bar = self.title_bar(cx);
         let bottom_bar = self.bottom_bar(window.has_active_dialog(cx), cx);
         // Rows built explicitly (rather than by wrapping) so each group starts a new row.
         let mut tiles: Vec<AnyElement> =
             self.games.iter().enumerate().map(|(ix, game)| self.tile(ix, game, &layout, window, cx)).collect();
+        let pinned_tiles: Vec<AnyElement> = tiles.drain(..pinned_count.min(tiles.len())).collect();
+        // A game just pinned: bring it into view in the bar.
+        if let Some(id) = self.scroll_to_pinned.take()
+            && let Some(ix) = self.games[..pinned_count.min(self.games.len())].iter().position(|g| g.id == id)
+        {
+            self.pinned_scroll.scroll_to_item(ix);
+        }
+        let pinned_bar = (!self.games.is_empty()).then(|| self.pinned_bar(pinned_tiles, &layout, cx));
         let mut sections = Vec::new();
         // The lines between groups go across the whole window, out from the centred grid.
         let window_width = f32::from(viewport.width);
         let line_offset = (window_width - grid_width(layout.columns, layout.tile_width)) / 2.;
-        let pinned_shown =
-            (self.pinned_since > 0 && layout.sections.first().is_some_and(|s| s.group == 0)).then(|| {
-                Presence::new(ElementId::Name(format!("pinned-section-{}", self.pinned_since).into()), true)
-                    .transition(arrival_motion(cx))
-                    .sample(window, cx)
-                    .progress
-            });
         for (section_ix, section) in layout.sections.iter().enumerate() {
-            // The "Pinned" heading, and the line under its section.
-            let fade = pinned_shown.filter(|_| section_ix <= 1);
             let mut rows = Vec::new();
             for &size in &section.rows {
                 let rest = tiles.split_off(size.min(tiles.len()));
@@ -2245,37 +2357,16 @@ impl Render for MulchApp {
             sections.push(
                 v_flex()
                     .gap(px(GRID_GAP))
-                    .when(layout.labelled && section_ix > 0, |this| {
-                        this.child(
-                            div()
-                                .h(px(1.))
-                                .w(px(window_width))
-                                .ml(px(-line_offset))
-                                .bg(cx.theme().border)
-                                .when_some(fade, |line, shown| line.opacity(shown)),
-                        )
+                    .when(section_ix > 0, |this| {
+                        this.child(div().h(px(1.)).w(px(window_width)).ml(px(-line_offset)).bg(cx.theme().border))
                     })
-                    .when(layout.labelled, |this| {
-                        this.child(
-                            v_flex()
-                                .h(px(HEADING_HEIGHT + if section.group == 0 { PINNED_NOTE_HEIGHT } else { 0. }))
-                                .when_some(fade.filter(|_| section.group == 0), |heading, shown| heading.opacity(shown))
-                                .justify_center()
-                                .items_center()
-                                .child(div().text_xl().font_bold().child(GROUP_NAMES[section.group]))
-                                // Under the "Pinned" heading.
-                                .when(section.group == 0, |this| {
-                                    this.child(
-                                        div()
-                                            .h(px(PINNED_NOTE_HEIGHT))
-                                            .text_sm()
-                                            .whitespace_nowrap()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(PINNED_NOTE),
-                                    )
-                                }),
-                        )
-                    })
+                    .child(
+                        v_flex()
+                            .h(px(HEADING_HEIGHT))
+                            .justify_center()
+                            .items_center()
+                            .child(div().text_xl().font_bold().child(GROUP_NAMES[section.group])),
+                    )
                     .children(rows),
             );
         }
@@ -2288,6 +2379,7 @@ impl Render for MulchApp {
             .size_full()
             .children(add_panel)
             .child(title_bar)
+            .children(pinned_bar)
             .child(
                 div()
                     .id("library")
