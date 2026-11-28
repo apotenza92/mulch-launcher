@@ -128,6 +128,15 @@ struct MulchApp {
     /// Games just pinned, until their first status: if their launcher must
     /// restart to turn on auto update, the user is asked.
     just_pinned: HashSet<String>,
+    /// How many times a game was pinned or unpinned in this run: a new key
+    /// for each arrival, so it fades in again.
+    pin_changes: u32,
+    /// Games pinned or unpinned in this run, and the change that moved each:
+    /// the tile fades in and rises at its new place.
+    moved: HashMap<String, u32>,
+    /// The change that made the "Pinned" section appear (0: none in this
+    /// run), so that it fades in then, and not at start.
+    pinned_since: u32,
     /// Ask the user to restart a launcher (game name, launcher name, platform)
     /// at the next frame.
     restart_prompt: Option<(String, &'static str, Platform)>,
@@ -170,6 +179,9 @@ impl MulchApp {
             checking_updates: false,
             recheck_updates: false,
             just_pinned: HashSet::new(),
+            pin_changes: 0,
+            moved: HashMap::new(),
+            pinned_since: 0,
             restart_prompt: None,
             hwnd: native_window(window),
             size_hook_installed: false,
@@ -323,6 +335,11 @@ impl MulchApp {
     }
 
     fn toggle_pin(&mut self, game: &Game, cx: &mut Context<Self>) {
+        self.pin_changes += 1;
+        self.moved.insert(game.id.clone(), self.pin_changes);
+        if self.settings.pinned.is_empty() {
+            self.pinned_since = self.pin_changes;
+        }
         if let Some(ix) = self.settings.pinned.iter().position(|id| *id == game.id) {
             self.settings.pinned.remove(ix);
             self.update_status.remove(&game.id);
@@ -1392,6 +1409,14 @@ impl MulchApp {
         let actions =
             reveal.should_render().then(|| self.poster_actions(game, (width, height), cx).opacity(reveal.progress));
 
+        // Just pinned or unpinned: it fades in and rises into its new place.
+        let arrival = self.moved.get(&game.id).map(|change| {
+            Presence::new(ElementId::Name(format!("arrive-{}-{change}", game.id).into()), true)
+                .transition(arrival_motion(cx))
+                .sample(window, cx)
+                .progress
+        });
+        let rise = f32::from(cx.theme().motion_tokens().distance_short.to_pixels(window.rem_size()));
         let theme = cx.theme();
         let poster = div().absolute().top_0().left_0().size_full().rounded(px(TILE_RADIUS)).bg(theme.muted).child(
             if self.art_pending.contains(&game.id) && !matches!(game.art, Some(Art::Cover(_))) {
@@ -1417,6 +1442,7 @@ impl MulchApp {
         div()
             .id(("game", ix))
             .relative()
+            .when_some(arrival, |tile, shown| tile.opacity(shown).top(px(rise * (1. - shown))))
             .w(px(width))
             .on_hover({
                 let id = game.id.clone();
@@ -1493,6 +1519,13 @@ fn motion(cx: &App, entering: bool) -> Transition {
     let tokens = cx.theme().motion_tokens();
     let easing = if entering { tokens.easing_enter.clone() } else { tokens.easing_exit.clone() };
     Transition::new(tokens.duration_fast).easing(easing)
+}
+
+/// The theme's default motion for a bigger change: a tile that moves to
+/// another group, or a group that appears.
+fn arrival_motion(cx: &App) -> Transition {
+    let tokens = cx.theme().motion_tokens();
+    Transition::new(tokens.duration_normal).easing(tokens.easing_enter.clone())
 }
 
 /// A click on a tile this soon after one of its buttons was pressed belongs to the button.
@@ -2186,7 +2219,16 @@ impl Render for MulchApp {
         // The lines between groups go across the whole window, out from the centred grid.
         let window_width = f32::from(viewport.width);
         let line_offset = (window_width - grid_width(layout.columns, layout.tile_width)) / 2.;
+        let pinned_shown =
+            (self.pinned_since > 0 && layout.sections.first().is_some_and(|s| s.group == 0)).then(|| {
+                Presence::new(ElementId::Name(format!("pinned-section-{}", self.pinned_since).into()), true)
+                    .transition(arrival_motion(cx))
+                    .sample(window, cx)
+                    .progress
+            });
         for (section_ix, section) in layout.sections.iter().enumerate() {
+            // The "Pinned" heading, and the line under its section.
+            let fade = pinned_shown.filter(|_| section_ix <= 1);
             let mut rows = Vec::new();
             for &size in &section.rows {
                 let rest = tiles.split_off(size.min(tiles.len()));
@@ -2204,12 +2246,20 @@ impl Render for MulchApp {
                 v_flex()
                     .gap(px(GRID_GAP))
                     .when(layout.labelled && section_ix > 0, |this| {
-                        this.child(div().h(px(1.)).w(px(window_width)).ml(px(-line_offset)).bg(cx.theme().border))
+                        this.child(
+                            div()
+                                .h(px(1.))
+                                .w(px(window_width))
+                                .ml(px(-line_offset))
+                                .bg(cx.theme().border)
+                                .when_some(fade, |line, shown| line.opacity(shown)),
+                        )
                     })
                     .when(layout.labelled, |this| {
                         this.child(
                             v_flex()
                                 .h(px(HEADING_HEIGHT + if section.group == 0 { PINNED_NOTE_HEIGHT } else { 0. }))
+                                .when_some(fade.filter(|_| section.group == 0), |heading, shown| heading.opacity(shown))
                                 .justify_center()
                                 .items_center()
                                 .child(div().text_xl().font_bold().child(GROUP_NAMES[section.group]))
