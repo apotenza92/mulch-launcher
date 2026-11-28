@@ -451,7 +451,9 @@ impl MulchApp {
             self.just_pinned.remove(&id);
             let Some(&Status::AutoUpdateOff(launcher)) = self.update_status.get(&id) else { continue };
             let Some(game) = self.games.iter().find(|g| g.id == id) else { continue };
-            if matches!(game.platform, Platform::Epic | Platform::Ubisoft) && self.restart_prompt.is_none() {
+            if matches!(game.platform, Platform::Epic | Platform::Ubisoft | Platform::BattleNet)
+                && self.restart_prompt.is_none()
+            {
                 self.restart_prompt = Some((game.name.clone(), launcher, game.platform));
             }
         }

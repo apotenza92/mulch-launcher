@@ -16,8 +16,10 @@
 //!     switch for all games (`epic-auto-update.json`). Epic only hides in
 //!     the tray when asked to close, so the user restarts it from a prompt
 //!     (see [`Updater::restart_launcher`]).
-//!   - Battle.net: the code that turns on a game's `AutoUpdate` is off
-//!     ([`BATTLENET_SETTINGS_WRITES`]) until its value format is verified.
+//!   - Battle.net: while Battle.net is closed, a pinned game's `AutoUpdate`
+//!     in `Battle.net.config` goes from `"false"` to `"true"` (verified on
+//!     2026-11-28, Battle.net 2.53: "Never" writes `"false"`).
+//!     ([`BATTLENET_SETTINGS_WRITES`] turns this off.)
 //!   - Ubisoft: its `autoPatching` switch is turned on while Ubisoft Connect
 //!     is closed (`ubisoft-auto-update.json`).
 //! - Settings change only while their launcher is closed: a launcher that
@@ -170,8 +172,8 @@ const EPIC_PROCESS: &str = "EpicGamesLauncher.exe";
 const REMOTE_GAP: Duration = Duration::from_secs(30 * 60);
 /// The Store is asked to update a game at most this often.
 const STORE_UPDATE_GAP: Duration = Duration::from_secs(6 * 60 * 60);
-/// Battle.net's `AutoUpdate` value format is not verified: no write until it is.
-const BATTLENET_SETTINGS_WRITES: bool = false;
+/// Write Battle.net's `AutoUpdate` (its format was verified on 2026-11-28).
+const BATTLENET_SETTINGS_WRITES: bool = true;
 
 /// A launcher started from here.
 #[derive(Clone, Copy, Debug)]
@@ -630,7 +632,7 @@ impl Updater {
         pinned_ids: &[String],
         launchers: &[Launcher],
     ) -> Result<HashMap<String, Status>, String> {
-        if !matches!(platform, Platform::Epic | Platform::Ubisoft) {
+        if !matches!(platform, Platform::Epic | Platform::Ubisoft | Platform::BattleNet) {
             return Err("MulchLauncher can't change this launcher's settings".into());
         }
         let exe = launcher_exe(launchers, platform).ok_or("its program wasn't found")?;
@@ -655,7 +657,6 @@ impl Updater {
         self.launches.remove(&exe);
         Ok(self.check(pinned, pinned_ids, launchers))
     }
-
 }
 
 /// The keys of a backup (`<key>` for game `<prefix><key>`) whose game is

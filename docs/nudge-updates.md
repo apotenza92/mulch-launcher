@@ -68,12 +68,18 @@
   - Else: "Updated N days ago", from `_LastUpdated` in
     `[<account>_DownloadHistory]`.
 - Battle.net:
-  - Status "Update waiting": the game folder's `.build.info` against
+  - Status "Update waiting": the game folder's `.build.info` (or its
+    `.product.db`) against
     `https://<region>.version.battle.net/<product>/versions`. MulchLauncher
     asks every 30 minutes per game, on a thread of its own, with a 10 s limit.
-  - The code that sets `AutoUpdate` from `"false"` to `"true"` in
-    `%APPDATA%\Battle.net\Battle.net.config` is off
-    (`BATTLENET_SETTINGS_WRITES`), until a test shows the value format.
+    Tested on 2026-11-28 with Hearthstone: a changed build key in the game's
+    `.product.db` showed "Update waiting".
+  - Sets `AutoUpdate` from `"false"` to `"true"` in
+    `%APPDATA%\Battle.net\Battle.net.config` while Battle.net is closed. In
+    Battle.net 2.53, Settings > Downloads > Automatic updates > "Never" for a
+    game writes `"AutoUpdate": "false"` and `"DownloadAllUpdates": "false"`
+    (tested on 2026-11-28). With Battle.net running, the restart prompt
+    offers to restart it.
   - The Agent's local API is not used: it refuses programs that Blizzard
     did not sign.
 - EA app: status from the last `sendInstallStatus` line in
