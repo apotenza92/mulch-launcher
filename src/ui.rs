@@ -1510,8 +1510,10 @@ fn marquee_offset(t: f32) -> f32 {
 }
 /// Labels for the recency groups (see `recency_groups`).
 const GROUP_NAMES: [&str; 4] = ["Pinned", "Played in the last week", "Played in the last month", "Everything else"];
-/// Beside the "Pinned" heading: what pinning does.
-const PINNED_NOTE: &str = "MulchLauncher pushes their updates while it runs";
+/// The height of the note under the "Pinned" heading.
+const PINNED_NOTE_HEIGHT: f32 = 20.;
+/// Under the "Pinned" heading: what pinning does.
+const PINNED_NOTE: &str = "MulchLauncher prioritises updates for these games";
 
 /// How much of a tile's width an icon (rather than cover art) takes up.
 const ICON_SHARE: f32 = 0.6;
@@ -2045,18 +2047,17 @@ impl Render for MulchApp {
                     .gap(px(GRID_GAP))
                     .when(layout.labelled, |this| {
                         this.child(
-                            div()
-                                .h(px(HEADING_HEIGHT - GRID_GAP))
-                                .flex()
-                                .items_end()
-                                .justify_center()
-                                .gap_2()
+                            v_flex()
+                                .h(px(HEADING_HEIGHT - GRID_GAP
+                                    + if section.group == 0 { PINNED_NOTE_HEIGHT } else { 0. }))
+                                .justify_end()
+                                .items_center()
                                 .child(div().text_xl().font_bold().child(GROUP_NAMES[section.group]))
-                                // One line, so the heading keeps its height (the layout counts on it).
+                                // Under the "Pinned" heading.
                                 .when(section.group == 0, |this| {
                                     this.child(
                                         div()
-                                            .pb(px(3.))
+                                            .h(px(PINNED_NOTE_HEIGHT))
                                             .text_sm()
                                             .whitespace_nowrap()
                                             .text_color(cx.theme().muted_foreground)
