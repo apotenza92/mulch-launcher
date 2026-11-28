@@ -1147,6 +1147,17 @@ fn launcher_programs(platform: Platform) -> &'static [&'static str] {
     }
 }
 
+/// Other programs that show the launcher's window: minimised with it when
+/// MulchLauncher starts it. Not used to tell whether the launcher runs.
+fn window_programs(platform: Platform) -> &'static [&'static str] {
+    match platform {
+        // The Rockstar Games Launcher's window belongs to Social Club, in
+        // another folder (games use Social Club too).
+        Platform::Rockstar => &["SocialClubHelper.exe"],
+        _ => &[],
+    }
+}
+
 /// Other programs that write the launcher's settings: they too must be closed.
 fn settings_writers(platform: Platform) -> &'static [&'static str] {
     match platform {
@@ -1253,11 +1264,12 @@ fn minimise_launcher_windows(platform: Platform, folder: &Path, how_long: Durati
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
 
+    let names: Vec<&str> = launcher_programs(platform).iter().chain(window_programs(platform)).copied().collect();
     let launcher_ids = || -> Vec<u32> {
         mulch_history::process_table()
             .unwrap_or_default()
             .iter()
-            .filter(|p| is_launcher_process(p, launcher_programs(platform), Some(folder), false))
+            .filter(|p| is_launcher_process(p, &names, Some(folder), false))
             .map(|p| p.id)
             .collect()
     };
