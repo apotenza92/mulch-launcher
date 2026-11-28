@@ -1436,25 +1436,20 @@ impl MulchApp {
                     .bg(theme.muted)
                     .child(poster),
             )
-            // A pinned game's pin, and how its update is going, while not hovered.
+            // A pinned game's pin, while not hovered (hovered, the pin button shows).
             .when(!hovered && self.is_pinned(game), |tile| {
                 let dark = cx.theme().mode.is_dark();
-                let status = self.update_status.get(&game.id).filter(|s| s.is_busy());
-                tile.child(
-                    h_flex()
-                        .absolute()
-                        .top(px(PIN_INSET))
-                        .left(px(PIN_INSET))
-                        .right(px(PIN_INSET))
-                        .justify_end()
-                        .gap_1()
-                        .children(status.map(|status| size_pill(status.short(), dark)))
-                        .child(pin_badge(dark)),
-                )
+                tile.child(div().absolute().top(px(PIN_INSET)).right(px(PIN_INSET)).child(pin_badge(dark)))
             })
             // The buttons sit above the poster, not clipped to its edges.
             .children(actions.map(|actions| {
                 deferred(div().absolute().top_0().left_0().w(px(width)).h(px(height)).child(actions)).with_priority(1)
+            }))
+            // How a pinned game's update is going, top left. Above the
+            // buttons (painted after them), so it shows while hovered too.
+            .children(self.update_status.get(&game.id).filter(|s| s.is_busy() && self.is_pinned(game)).map(|status| {
+                let badge = status_badge(&game.id, status, cx.theme().mode.is_dark());
+                deferred(div().absolute().top(px(PIN_INSET)).left(px(PIN_INSET)).child(badge)).with_priority(1)
             }))
             .child({
                 // One line, cut short with "…"; while hovered, a name that's cut
@@ -1790,6 +1785,48 @@ const SIZE_PILL_INSET: f32 = 10.;
 const SIZE_PILL_GAP: f32 = 10.;
 
 /// A pinned game's mark in the top right corner, in the size pill's style.
+/// A small round badge for a pinned game's update: a pulsing download arrow
+/// while an update waits, a spinner (or the percent) while it updates, a
+/// clock while it waits for the game to close. The tooltip says it in full.
+fn status_badge(game_id: &str, status: &Status, dark: bool) -> Stateful<Div> {
+    let (fill, ink, edge) = badge_colors(dark);
+    let icon = |path: &'static str| Icon::empty().path(path).size(px(SIZE_PILL_HEIGHT * 0.58)).into_any_element();
+    let content = match status {
+        Status::Updating(Some(percent)) => {
+            div().text_size(px(9.)).font_bold().child(format!("{percent}")).into_any_element()
+        }
+        Status::Updating(None) => Spinner::new().xsmall().color(ink).into_any_element(),
+        Status::WaitingForGame => icon("mulch/clock.svg"),
+        _ => div()
+            .child(icon("mulch/download.svg"))
+            .with_animation(
+                ElementId::Name(format!("update-waiting-{game_id}").into()),
+                Animation::new(std::time::Duration::from_secs(2)).repeat().with_easing(pulsating_between(0.35, 1.)),
+                |badge, delta| badge.opacity(delta),
+            )
+            .into_any_element(),
+    };
+    let badge = div()
+        .id(ElementId::Name(format!("update-status-{game_id}").into()))
+        .size(px(SIZE_PILL_HEIGHT))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(fill)
+        .border_1()
+        .border_color(edge)
+        .text_color(ink)
+        .child(content);
+    with_tooltip(badge, status.label())
+}
+
+/// Fill, ink and edge of the small round badges on a poster.
+fn badge_colors(dark: bool) -> (Hsla, Hsla, Hsla) {
+    let shade = |l: f32| gpui_kit::hsla(240. / 360., 0.06, l, 1.);
+    if dark { (shade(0.16), gpui_kit::white(), shade(0.36)) } else { (gpui_kit::white(), shade(0.15), shade(0.85)) }
+}
+
 fn pin_badge(dark: bool) -> Div {
     let shade = |l: f32| gpui_kit::hsla(240. / 360., 0.06, l, 1.);
     let (fill, ink, edge) = if dark {
