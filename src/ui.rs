@@ -208,6 +208,7 @@ impl MulchApp {
             ],
         };
         app.apply_theme(window, cx);
+        background::set_keep_awake(!app.settings.allow_sleep);
         // Closing the window keeps the app in the tray, so pinned games keep
         // updating. Quit from the tray icon.
         if let Some(tray) = &app.tray {
@@ -2050,6 +2051,24 @@ fn settings_pages(app: WeakEntity<MulchApp>) -> Vec<setting::SettingPage> {
         .mx(px(FOCUS_RING_SPACE)),
     )
     .description("Keeps pinned games up to date from the tray after you sign in");
+    let (d, e) = (app.clone(), app.clone());
+    let awake = SettingItem::new(
+        "Keep the PC awake",
+        SettingField::switch(
+            move |cx| read(&d, cx, |app| !app.settings.allow_sleep),
+            move |on, cx| {
+                e.update(cx, |app, cx| {
+                    app.settings.allow_sleep = !on;
+                    app.settings.save();
+                    background::set_keep_awake(on);
+                    cx.notify();
+                })
+                .ok();
+            },
+        )
+        .mx(px(FOCUS_RING_SPACE)),
+    )
+    .description("The PC stays awake so pinned games keep updating, but the screen can still turn off");
     let theme = SettingItem::new(
         "Theme",
         SettingField::dropdown(
@@ -2079,7 +2098,7 @@ fn settings_pages(app: WeakEntity<MulchApp>) -> Vec<setting::SettingPage> {
         .mx(px(FOCUS_RING_SPACE)),
     );
     vec![
-        SettingPage::new("General").group(SettingGroup::new().item(start)),
+        SettingPage::new("General").group(SettingGroup::new().item(start).item(awake)),
         SettingPage::new("Appearance").group(SettingGroup::new().item(theme)),
     ]
 }

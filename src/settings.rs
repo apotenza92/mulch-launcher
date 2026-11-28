@@ -25,6 +25,10 @@ pub struct Settings {
     /// Pinned games (by id), in the order they were pinned: shown first and
     /// kept up to date while MulchLauncher runs.
     pub pinned: Vec<String>,
+    /// Let the PC sleep while MulchLauncher runs. Off by default: MulchLauncher
+    /// keeps the PC awake (the display can still turn off), so pinned games
+    /// keep updating.
+    pub allow_sleep: bool,
 }
 
 fn path() -> Option<PathBuf> {
