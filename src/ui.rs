@@ -83,7 +83,8 @@ struct MulchApp {
     /// and the display scale they were made for.
     sized_icons: HashMap<PathBuf, PathBuf>,
     icon_scale: f32,
-    /// Poster-shaped backdrops for games that only have an icon, by icon.
+    /// What to draw for a game's art, by its file: a poster-shaped backdrop
+    /// for an icon, and a 2:3 crop for a poster that isn't 2:3.
     backdrops: HashMap<PathBuf, PathBuf>,
     /// The game tile under the mouse, which shows its full name.
     hovered_tile: Option<usize>,
@@ -389,6 +390,10 @@ impl MulchApp {
         } else {
             div()
                 .id("pinned-row")
+                // Room inside the row (which clips) for a hovered poster's lift
+                // and shadow, taken back outside so the layout stays the same.
+                .p(px(PINNED_ROW_ROOM))
+                .m(px(-PINNED_ROW_ROOM))
                 .max_w_full()
                 .flex()
                 .items_start()
@@ -1120,7 +1125,15 @@ impl MulchApp {
             .games
             .iter()
             .filter_map(|g| match &g.art {
-                Some(Art::Icon(icon)) if !self.backdrops.contains_key(icon) => Some(icon.clone()),
+                Some(Art::Icon(icon) | Art::Cover(icon)) if !self.backdrops.contains_key(icon) => Some(icon.clone()),
+                _ => None,
+            })
+            .collect();
+        let covers: HashSet<PathBuf> = self
+            .games
+            .iter()
+            .filter_map(|g| match &g.art {
+                Some(Art::Cover(p)) => Some(p.clone()),
                 _ => None,
             })
             .collect();
@@ -1132,7 +1145,14 @@ impl MulchApp {
                 .background_spawn(async move {
                     wanted
                         .into_iter()
-                        .filter_map(|icon| Some((icon.clone(), art::backdrop(&icon, ICON_SHARE)?)))
+                        .filter_map(|file| {
+                            let made = if covers.contains(&file) {
+                                art::cover_2x3(&file)?
+                            } else {
+                                art::backdrop(&file, ICON_SHARE)?
+                            };
+                            Some((file, made))
+                        })
                         .collect::<Vec<_>>()
                 })
                 .await;
@@ -1621,8 +1641,8 @@ impl MulchApp {
             id: game.id.clone(),
             game: game.clone(),
             backdrops: match &game.art {
-                Some(Art::Icon(icon)) => {
-                    self.backdrops.get(icon).map(|b| (icon.clone(), b.clone())).into_iter().collect()
+                Some(Art::Icon(file) | Art::Cover(file)) => {
+                    self.backdrops.get(file).map(|b| (file.clone(), b.clone())).into_iter().collect()
                 }
                 _ => HashMap::new(),
             },
@@ -1837,6 +1857,9 @@ impl Render for DraggedGame {
             )
     }
 }
+
+/// Room around the Pinned row's posters for a hovered poster's lift and shadow.
+const PINNED_ROW_ROOM: f32 = 14.;
 
 /// The empty Pinned section's drop area: its size and its one line.
 const DROP_ZONE_HEIGHT: f32 = 88.;
@@ -2130,6 +2153,8 @@ fn artwork(game: &Game, width: f32, backdrops: &HashMap<PathBuf, PathBuf>) -> An
         // Fills the tile: scaled evenly until it covers it, trimming what spills
         // over; never stretched.
         Some(Art::Cover(path)) => {
+            // The 2:3 crop when the poster isn't 2:3 (see `art::cover_2x3`).
+            let path = backdrops.get(path).unwrap_or(path);
             img(path.clone()).size_full().rounded(px(TILE_RADIUS)).object_fit(ObjectFit::Cover).into_any_element()
         }
         Some(Art::Icon(path)) => div()

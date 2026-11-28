@@ -97,6 +97,59 @@ pub fn sized(icon: &Path, size: u32) -> Option<PathBuf> {
     Some(out)
 }
 
+/// The poster to draw for `cover`: the file itself when it is 2:3 (to 1%)
+/// and has no plain border, else a copy with any plain border (bars of one
+/// colour baked into the art) trimmed and cropped to 2:3 around its middle.
+/// gpui rounds the corners of an image's own bounds, so a poster that is
+/// scaled past its tile loses its rounded corners, and a border shows as a
+/// bar. Cached.
+pub fn cover_2x3(cover: &Path) -> Option<PathBuf> {
+    let out = cache_dir()?.join(format!("{}-cover2.png", cache_key(cover)?));
+    if out.is_file() {
+        return Some(out);
+    }
+    let image = image::open(cover).ok()?.to_rgb8();
+    let (w, h) = image.dimensions();
+    if w < 8 || h < 8 {
+        return None;
+    }
+    let (left, top, right, bottom) = plain_border(&image);
+    let (w2, h2) = (w - left - right, h - top - bottom);
+    let is_2x3 = (w2 as f32 * 3. - h2 as f32 * 2.).abs() <= h2 as f32 * 2. * 0.01;
+    if left + top + right + bottom == 0 && is_2x3 {
+        return Some(cover.to_path_buf());
+    }
+    let (crop_w, crop_h) = if w2 * 3 > h2 * 2 { (h2 * 2 / 3, h2) } else { (w2, w2 * 3 / 2) };
+    let (crop_w, crop_h) = (crop_w.clamp(1, w2), crop_h.clamp(1, h2));
+    let (x, y) = (left + (w2 - crop_w) / 2, top + (h2 - crop_h) / 2);
+    image::imageops::crop_imm(&image, x, y, crop_w, crop_h).to_image().save(&out).ok()?;
+    Some(out)
+}
+
+/// How many rows or columns of one plain colour each edge of `image` has
+/// (left, top, right, bottom), at most a tenth of its size per edge. Only
+/// near-black or near-white lines count.
+fn plain_border(image: &image::RgbImage) -> (u32, u32, u32, u32) {
+    let (w, h) = image.dimensions();
+    // A line is plain when it is near black or near white (as bars are, not
+    // a sky or a backdrop of the art) and every pixel is within a small step
+    // of its first.
+    let plain = |pixels: &mut dyn Iterator<Item = &image::Rgb<u8>>| {
+        let mut pixels = pixels.peekable();
+        let Some(first) = pixels.peek().map(|p| p.0) else { return false };
+        let dark_or_light = first.iter().all(|&c| c <= 40) || first.iter().all(|&c| c >= 235);
+        dark_or_light && pixels.all(|p| p.0.iter().zip(first).all(|(a, b)| a.abs_diff(b) <= 24))
+    };
+    let row = |y: u32| plain(&mut (0..w).map(|x| image.get_pixel(x, y)));
+    let column = |x: u32| plain(&mut (0..h).map(|y| image.get_pixel(x, y)));
+    let count = |limit: u32, is_plain: &dyn Fn(u32) -> bool| (0..limit).take_while(|&i| is_plain(i)).count() as u32;
+    let top = count(h / 10, &|i| row(i));
+    let bottom = count(h / 10, &|i| row(h - 1 - i));
+    let left = count(w / 10, &|i| column(i));
+    let right = count(w / 10, &|i| column(w - 1 - i));
+    (left, top, right, bottom)
+}
+
 /// A portrait backdrop for a game that has only an icon, so its tile looks
 /// like a poster: the icon's own colours blurred into a soft glow that fills
 /// the tile, darker towards the bottom, with a soft shadow where the icon is
