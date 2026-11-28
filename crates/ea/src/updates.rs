@@ -4,10 +4,12 @@
 //! (`EADesktopVerbose.log`) gets one `sendInstallStatus` line with the
 //! game's status as JSON each time the app shows the game, and each start
 //! logs a `Telemetry Event [settings]` line with `"auto_games_update"`
-//! ("Automatic game updates" in its settings).
+//! ("Automatic game updates" in its settings). While the app downloads, it
+//! logs the percent that it shows on its taskbar button
+//! (`ProgressManager::Impl::updateTaskbar`): one value for all games.
 //!
 //! Other lines in these logs can hold an access token. This module reads
-//! only the two kinds of line above, and keeps no other text.
+//! only the three kinds of line above, and keeps no other text.
 
 use mulch_core::files;
 use std::collections::HashMap;
@@ -25,6 +27,8 @@ const SETTINGS_LOGS: &[&str] = &["EADesktop.log", "EADesktopVerbose.log", "EADes
 pub struct GameStatus {
     pub update_available: bool,
     pub updating: bool,
+    /// How far the update is, when it is the only game that the app updates.
+    pub percent: Option<u8>,
     /// From the log the app rotated out (the current log has no line for
     /// the game): the state can be long over.
     pub old: bool,
@@ -37,6 +41,8 @@ struct LogFacts {
     games: HashMap<String, GameStatus>,
     /// The last `auto_games_update` value.
     auto_games_update: Option<bool>,
+    /// The last taskbar percent, while the app showed it.
+    progress: Option<u8>,
 }
 
 fn logs_dir() -> Option<PathBuf> {
@@ -50,11 +56,15 @@ pub fn game_status(install_dir: &Path) -> Option<GameStatus> {
 
 fn status_in(dir: &Path, install_dir: &Path) -> Option<GameStatus> {
     let key = folder_key(&install_dir.to_string_lossy());
-    if let Some(status) = facts(&dir.join(STATUS_LOG)).games.get(&key) {
-        return Some(*status);
+    let current = facts(&dir.join(STATUS_LOG));
+    if let Some(status) = current.games.get(&key) {
+        // The taskbar shows one percent for all games: use it only when
+        // this game is the only one that the app updates.
+        let alone = status.updating && current.games.values().filter(|g| g.updating).count() == 1;
+        return Some(GameStatus { percent: current.progress.filter(|_| alone), ..*status });
     }
     let old = facts(&dir.join(OLD_STATUS_LOG)).games.get(&key).copied()?;
-    Some(GameStatus { old: true, ..old })
+    Some(GameStatus { old: true, percent: None, ..old })
 }
 
 /// Whether "Automatic game updates" is on in the EA app, as it last logged.
@@ -97,17 +107,22 @@ fn facts(path: &Path) -> LogFacts {
     facts
 }
 
-/// A status line, or a settings line.
+/// A status line, a settings line, or a taskbar progress line.
 fn is_wanted(line: &str) -> bool {
     (line.contains("sendInstallStatus") && line.contains("onGameStatusUpdated"))
         || line.contains("Telemetry Event [settings]")
+        || line.contains(PROGRESS)
 }
+
+const PROGRESS: &str = "ProgressManager::Impl::updateTaskbar";
 
 fn add_line(facts: &mut LogFacts, line: &str) {
     if line.contains("Telemetry Event [settings]") {
         if let Some(on) = parse_auto_games_update(line) {
             facts.auto_games_update = Some(on);
         }
+    } else if line.contains(PROGRESS) {
+        facts.progress = parse_progress(line);
     } else if is_wanted(line) {
         for (folder, status) in parse_status_line(line) {
             facts.games.insert(folder, status);
@@ -134,12 +149,26 @@ fn parse_status_line(line: &str) -> Vec<(String, GameStatus)> {
             let flag = |key: &str| status[key].as_bool().unwrap_or(false);
             let game = GameStatus {
                 update_available: flag("updateavailable") || flag("updaterequired"),
-                updating: flag("updating") || flag("installing"),
+                // A repair downloads files again, as an update does.
+                updating: flag("updating") || flag("installing") || flag("repairing"),
+                percent: None,
                 old: false,
             };
             Some((folder_key(folder), game))
         })
         .collect()
+}
+
+/// The percent in `progress: value=95, range=[0, 100], paused=false,
+/// visible=true`, when the app shows it.
+fn parse_progress(line: &str) -> Option<u8> {
+    let rest = &line[line.find(PROGRESS)?..];
+    if !rest.contains("range=[0, 100]") || !rest.contains("visible=true") {
+        return None;
+    }
+    let value = &rest[rest.find("value=")? + "value=".len()..];
+    let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u8>().ok().filter(|p| *p <= 100)
 }
 
 fn parse_auto_games_update(line: &str) -> Option<bool> {
@@ -175,10 +204,15 @@ mod tests {
         let updating = LOG.replace(r#""installing":false"#, r#""installing":true"#);
         assert_eq!(
             parse_log(&updating).games[&key],
-            GameStatus { update_available: false, updating: true, old: false }
+            GameStatus { update_available: false, updating: true, percent: None, old: false }
         );
         let waiting = LOG.replace(r#""updaterequired":false,"updating""#, r#""updaterequired":true,"updating""#);
-        assert_eq!(parse_log(&waiting).games[&key], GameStatus { update_available: true, updating: false, old: false });
+        assert_eq!(
+            parse_log(&waiting).games[&key],
+            GameStatus { update_available: true, updating: false, percent: None, old: false }
+        );
+        let repairing = LOG.replace(r#""repairing":false"#, r#""repairing":true"#);
+        assert!(parse_log(&repairing).games[&key].updating);
     }
 
     #[test]
@@ -209,6 +243,26 @@ mod tests {
         // The current log has a line: it wins, and it is not old.
         std::fs::write(dir.join(STATUS_LOG), LOG).unwrap();
         assert_eq!(status_in(&dir, game), Some(GameStatus::default()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn takes_the_taskbar_percent_only_for_a_lone_update() {
+        let dir = std::env::temp_dir().join(format!("mulch-ea-progress-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let game = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\EA SPORTS FC 27");
+        let progress = "\t[2026-11-28T09:40:00.000Z]\tVERBOSE \t(eax::services::windowing::ProgressManager::Impl::updateTaskbar)\tprogress: value=42, range=[0, 100], paused=false, visible=true\n";
+        let updating = LOG.replace(r#""installing":false"#, r#""installing":true"#);
+        std::fs::write(dir.join(STATUS_LOG), format!("{updating}{progress}")).unwrap();
+        assert_eq!(status_in(&dir, game).unwrap().percent, Some(42));
+        // Hidden again: no percent.
+        let hidden = progress.replace("visible=true", "visible=false");
+        std::fs::write(dir.join(STATUS_LOG), format!("{updating}{progress}{hidden}")).unwrap();
+        assert_eq!(status_in(&dir, game).unwrap().percent, None);
+        // Two games update: the percent is for both, so it is not used.
+        let other = updating.replace("EA SPORTS FC 27", "Other Game");
+        std::fs::write(dir.join(STATUS_LOG), format!("{updating}{other}{progress}")).unwrap();
+        assert_eq!(status_in(&dir, game).unwrap().percent, None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

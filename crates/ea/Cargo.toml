@@ -1,7 +1,7 @@
 [package]
 name = "mulch-ea"
 version = "0.1.0"
-description = "EA app library for MulchLauncher (launcher only)"
+description = "EA app library for MulchLauncher"
 edition = "2024"
 license = "MIT"
 publish = false

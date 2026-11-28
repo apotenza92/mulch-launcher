@@ -560,7 +560,7 @@ impl Updater {
                 match ea::game_status(dir?) {
                     // From the rotated-out log only: unknown.
                     Some(status) if status.old => None,
-                    Some(status) if status.updating => Some(Status::Updating(None)),
+                    Some(status) if status.updating => Some(Status::Updating(status.percent)),
                     Some(status) if status.update_available => Some(Status::UpdateAvailable(name)),
                     _ => (ea::auto_games_update() == Some(false)).then_some(Status::TurnOnAutoUpdate(name)),
                 }
