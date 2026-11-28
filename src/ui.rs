@@ -1711,11 +1711,11 @@ fn theme_mode(choice: ThemeChoice, windows: WindowAppearance) -> ThemeMode {
     }
 }
 
-/// Where the window opens: a tall, narrow window, 4 games across and the full
+/// Where the window opens: a tall window, 6 games across and the full
 /// height of the screen's work area (without the taskbar), less a margin at
 /// the top and the bottom, centred across. Smaller if the screen is.
 fn default_window_bounds(cx: &App) -> Bounds<Pixels> {
-    const COLUMNS: usize = 4;
+    const COLUMNS: usize = 6;
     /// Space above and below the window.
     const SCREEN_MARGIN: f32 = 16.;
     let width = GRID_MARGIN_X * 2. + grid_width(COLUMNS, TILE_WIDTH);
