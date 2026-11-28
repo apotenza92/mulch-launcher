@@ -553,7 +553,7 @@ impl Updater {
                 if pass.off.battlenet.contains(&game.id) {
                     return Some(Status::AutoUpdateOff(name));
                 }
-                self.battlenet_needs_update(dir?).then_some(Status::UpdateAvailable(name))
+                self.battlenet_update(dir?, name)
             }
             Platform::Ea => {
                 use mulch_ea::updates as ea;
@@ -569,9 +569,15 @@ impl Updater {
             Platform::Gog => {
                 use mulch_gog::updates as gog;
                 let id = game.id.strip_prefix("gog:")?;
+                if gog::updating(id) == Some(true) {
+                    return Some(Status::Updating(None));
+                }
                 let installed = gog::installed_build(dir?, id)?;
                 let product = id.to_string();
-                let builds = self.gog_builds.get(id, move || gog::main_builds(&product))?;
+                let Some(builds) = self.gog_builds.get(id, move || gog::main_builds(&product)) else {
+                    // GOG's list is not in yet: nothing is known.
+                    return self.gog_builds.waiting(id).then_some(Status::Checking);
+                };
                 (gog::needs_update(&installed, &builds) == Some(true)).then_some(Status::UpdateAvailable(name))
             }
             Platform::Rockstar => {
@@ -582,16 +588,18 @@ impl Updater {
         }
     }
 
-    /// Whether Blizzard's version list has a newer build than the game in `dir`.
-    fn battlenet_needs_update(&self, dir: &Path) -> bool {
+    /// An update waits when Blizzard's version list has a newer build than
+    /// the game in `dir`. Checking while the list is not in yet.
+    fn battlenet_update(&self, dir: &Path, name: &'static str) -> Option<Status> {
         use mulch_battlenet::updates as battlenet;
-        let Some(uid) = battlenet::uid_for(dir) else { return false };
-        let Some(info) = battlenet::build_info(dir, &uid) else { return false };
+        let uid = battlenet::uid_for(dir)?;
+        let info = battlenet::build_info(dir, &uid)?;
         let (region, product) = (info.region.clone(), info.product.clone());
         let key = format!("{region}/{product}");
-        self.battlenet_builds
-            .get(&key, move || battlenet::latest(&region, &product))
-            .is_some_and(|latest| info.needs_update(&latest))
+        let Some(latest) = self.battlenet_builds.get(&key, move || battlenet::latest(&region, &product)) else {
+            return self.battlenet_builds.waiting(&key).then_some(Status::Checking);
+        };
+        info.needs_update(&latest).then_some(Status::UpdateAvailable(name))
     }
 
     /// The Microsoft Store's queue for an Xbox game. Also asks the Store to
@@ -1101,6 +1109,13 @@ impl<T: Clone + Send + 'static> Remote<T> {
         }
         value
     }
+
+    /// Whether the first answer for `key` is still on its way. After a
+    /// failed request, it is not.
+    fn waiting(&self, key: &str) -> bool {
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(key).is_some_and(|entry| entry.busy && entry.value.is_none())
+    }
 }
 
 /// Arguments that start a launcher in the background, where it has them (it
@@ -1481,6 +1496,28 @@ mod tests {
     }
 
     #[test]
+    fn remote_waits_only_for_a_first_answer_on_its_way() {
+        let remote: Remote<String> = Remote::default();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        assert_eq!(remote.get("w", move || wait.recv().ok().map(|_| "1".to_string())), None);
+        assert!(remote.waiting("w"));
+        go.send(()).unwrap();
+        let started = Instant::now();
+        while remote.waiting("w") && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(remote.get("w", || None).as_deref(), Some("1"));
+        // A failed request: no answer, and nothing on its way.
+        remote.get("f", || None);
+        let started = Instant::now();
+        while remote.waiting("f") && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!remote.waiting("f"));
+        assert!(!remote.waiting("never asked"));
+    }
+
+    #[test]
     fn remote_answers_come_from_a_thread_and_stay() {
         let remote: Remote<String> = Remote::default();
         assert_eq!(remote.get("a", || Some("1".into())), None);
@@ -1488,6 +1525,7 @@ mod tests {
         while remote.get("a", || Some("2".into())).is_none() && started.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(!remote.waiting("a"));
         // The first answer, until REMOTE_GAP passes.
         assert_eq!(remote.get("a", || Some("3".into())).as_deref(), Some("1"));
         assert_eq!(remote.get("b", || None), None);
