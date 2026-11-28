@@ -1158,7 +1158,7 @@ impl MulchApp {
 
     /// The bar at the bottom of the window: the launchers and chat apps,
     /// centred. Not shown when none are installed.
-    fn bottom_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn bottom_bar(&self, dialog_open: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.launchers.is_empty() && self.social.is_empty() {
             return None;
         }
@@ -1176,7 +1176,9 @@ impl MulchApp {
             .child(self.launcher_row(cx));
         // Deferred above a hovered tile's buttons (also deferred, so not
         // clipped by the library), which can reach down past its bottom edge.
-        Some(div().h(px(TOOLBAR_HEIGHT)).flex_shrink_0().child(deferred(bar).with_priority(2)).into_any_element())
+        // Not while a dialog is open: the dialog (deferred too) must stay on top.
+        let bar = if dialog_open { bar.into_any_element() } else { deferred(bar).with_priority(2).into_any_element() };
+        Some(div().h(px(TOOLBAR_HEIGHT)).flex_shrink_0().child(bar).into_any_element())
     }
     /// Applies the chosen theme (for "same as Windows", whichever Windows is using).
     fn apply_theme(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1569,9 +1571,10 @@ fn default_window_size(cx: &App) -> gpui_kit::Size<Pixels> {
     let height = TITLE_BAR_HEIGHT
         + 2. * TOOLBAR_HEIGHT
         + GRID_PADDING
-        + GROUPS * HEADING_HEIGHT
+        + GROUPS * (HEADING_HEIGHT + GRID_GAP)
         + (GROUPS - 0.5) * row
-        + (GROUPS - 1.) * GRID_GAP;
+        // Between groups: a gap, the line, a gap.
+        + (GROUPS - 1.) * (2. * GRID_GAP + 1.);
     let screen = cx.primary_display().map(|d| d.bounds().size);
     let (max_width, max_height) =
         screen.map(|s| (f32::from(s.width), f32::from(s.height) * 0.95)).unwrap_or((width, height));
@@ -1979,8 +1982,13 @@ fn save_library(games: Vec<Game>) {
 }
 
 /// The settings dialog's size.
-const SETTINGS_WIDTH: f32 = 640.;
+/// Wide enough that each control sits on the right of its row (below 480 px
+/// for the page, the kit puts it under the text).
+const SETTINGS_WIDTH: f32 = 760.;
 const SETTINGS_HEIGHT: f32 = 360.;
+/// Space on each side of a settings control, so that its keyboard focus ring
+/// isn't cut off by the page's edges.
+const FOCUS_RING_SPACE: f32 = 4.;
 
 /// The pages of the settings dialog. Each field reads and changes the app's
 /// settings through `app`.
@@ -2001,7 +2009,8 @@ fn settings_pages(app: WeakEntity<MulchApp>) -> Vec<setting::SettingPage> {
                 })
                 .ok();
             },
-        ),
+        )
+        .mx(px(FOCUS_RING_SPACE)),
     )
     .description("Keeps pinned games up to date from the tray after you sign in");
     let theme = SettingItem::new(
@@ -2029,7 +2038,8 @@ fn settings_pages(app: WeakEntity<MulchApp>) -> Vec<setting::SettingPage> {
                 };
                 app.update(cx, |app, cx| app.set_theme(choice, cx)).ok();
             },
-        ),
+        )
+        .mx(px(FOCUS_RING_SPACE)),
     );
     vec![
         SettingPage::new("General").group(SettingGroup::new().item(start)),
@@ -2047,7 +2057,9 @@ fn open_restart_prompt(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let text = format!("MulchLauncher needs to restart {launcher} to prioritise {game}'s updates and get them done in the background as soon as they come out.");
+    let text = format!(
+        "MulchLauncher needs to restart {launcher} to prioritise {game}'s updates and get them done in the background as soon as they come out."
+    );
     let title = SharedString::from(format!("Restart {launcher}?"));
     let ok = SharedString::from(format!("Restart {launcher}"));
     let text = SharedString::from(text);
@@ -2085,11 +2097,14 @@ impl Render for MulchApp {
         let layout = grid_layout(&self.recency_groups(), f32::from(viewport.width) - GRID_MARGIN_X * 2.);
         let title_bar = self.title_bar(cx);
         let toolbar = self.toolbar(cx);
-        let bottom_bar = self.bottom_bar(cx);
+        let bottom_bar = self.bottom_bar(window.has_active_dialog(cx), cx);
         // Rows built explicitly (rather than by wrapping) so each group starts a new row.
         let mut tiles: Vec<AnyElement> =
             self.games.iter().enumerate().map(|(ix, game)| self.tile(ix, game, &layout, window, cx)).collect();
         let mut sections = Vec::new();
+        // The lines between groups go across the whole window, out from the centred grid.
+        let window_width = f32::from(viewport.width);
+        let line_offset = (window_width - grid_width(layout.columns, layout.tile_width)) / 2.;
         for (section_ix, section) in layout.sections.iter().enumerate() {
             let mut rows = Vec::new();
             for &size in &section.rows {
@@ -2102,24 +2117,20 @@ impl Render for MulchApp {
                         .children(std::mem::replace(&mut tiles, rest)),
                 );
             }
-            // Each row and heading is centred.
+            // Each row and heading is centred. Between groups, a line with
+            // the same gap above and below the heading.
             sections.push(
                 v_flex()
                     .gap(px(GRID_GAP))
+                    .when(layout.labelled && section_ix > 0, |this| {
+                        this.child(div().h(px(1.)).w(px(window_width)).ml(px(-line_offset)).bg(cx.theme().border))
+                    })
                     .when(layout.labelled, |this| {
                         this.child(
                             v_flex()
-                                .relative()
-                                .h(px(HEADING_HEIGHT - GRID_GAP
-                                    + if section.group == 0 { PINNED_NOTE_HEIGHT } else { 0. }))
-                                .justify_end()
+                                .h(px(HEADING_HEIGHT + if section.group == 0 { PINNED_NOTE_HEIGHT } else { 0. }))
+                                .justify_center()
                                 .items_center()
-                                // A line between groups.
-                                .when(section_ix > 0, |this| {
-                                    this.child(
-                                        div().absolute().top_0().left_0().right_0().h(px(1.)).bg(cx.theme().border),
-                                    )
-                                })
                                 .child(div().text_xl().font_bold().child(GROUP_NAMES[section.group]))
                                 // Under the "Pinned" heading.
                                 .when(section.group == 0, |this| {

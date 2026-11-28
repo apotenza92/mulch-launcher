@@ -10,8 +10,9 @@ pub const COVER_ASPECT: f32 = 1.5;
 pub const GRID_GAP: f32 = 16.;
 /// A game's name under its poster (text_sm) and the space above it.
 pub const LABEL_HEIGHT: f32 = 30.;
-/// A group's heading (text_xl) and the space under it, above the gap to its first row.
-pub const HEADING_HEIGHT: f32 = 46.;
+/// A group's heading (text_xl, one line). Above it: the line between groups and a gap;
+/// under it: a gap to its first row.
+pub const HEADING_HEIGHT: f32 = 28.;
 
 /// Every tile's width.
 pub const TILE_WIDTH: f32 = 180.;
