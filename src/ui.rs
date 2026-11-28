@@ -2,7 +2,7 @@
 //! by when it was last played, and a bottom bar with Settings, the launchers
 //! and chat apps, and Add a game.
 
-use gpui_kit::base::{Presence, Transition};
+use gpui_kit::base::{Presence, Spring, Stagger, StaggerOrigin, Transition, spring};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::spinner::Spinner;
@@ -25,8 +25,10 @@ use mulch_launcher::updates::{self, Status, Updater};
 use mulch_manual as manual;
 use mulch_posters as posters;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use crate::background::{self, Tray, TrayCommand};
@@ -128,12 +130,25 @@ struct MulchApp {
     /// Games just pinned, until their first status: if their launcher must
     /// restart to turn on auto update, the user is asked.
     just_pinned: HashSet<String>,
-    /// How many times a game was pinned or unpinned in this run: a new key
-    /// for each arrival, so it fades in again.
-    pin_changes: u32,
-    /// Games pinned or unpinned in this run, and the change that moved each:
-    /// the tile fades in and rises at its new place.
-    moved: HashMap<String, u32>,
+    /// Each tile's place on screen in the last frame, so that a tile that a
+    /// pin or an unpin moves can go from its old place to its new one.
+    tile_places: Rc<RefCell<TilePlaces>>,
+    /// How many times a game was pinned or unpinned in this run: each time
+    /// starts a new move.
+    moves: u32,
+    /// The game that flies to its new place while the tiles move, until the
+    /// move ends. None when nothing moves.
+    flight: Option<String>,
+    /// How much of the move is left this frame: 1 at the start, 0 at the end.
+    move_left: f32,
+    /// How many frames the window drew.
+    frame: u64,
+    /// The tiles' entrance: its number (a new one each time the window
+    /// opens) and when it started.
+    entrance: (u32, std::time::Instant),
+    /// The poster button under the mouse, and the poster button pressed.
+    hovered_button: Option<String>,
+    pressed_button: Option<String>,
     /// The Pinned bar's sideways scroll.
     pinned_scroll: ScrollHandle,
     /// A game just pinned, to scroll into view in the bar.
@@ -180,8 +195,14 @@ impl MulchApp {
             checking_updates: false,
             recheck_updates: false,
             just_pinned: HashSet::new(),
-            pin_changes: 0,
-            moved: HashMap::new(),
+            tile_places: Rc::default(),
+            moves: 0,
+            flight: None,
+            move_left: 0.,
+            frame: 0,
+            entrance: (0, std::time::Instant::now()),
+            hovered_button: None,
+            pressed_button: None,
             pinned_scroll: ScrollHandle::new(),
             scroll_to_pinned: None,
             restart_prompt: None,
@@ -398,25 +419,33 @@ impl MulchApp {
             .border_b_1()
             .border_color(border)
             .drag_over::<DraggedGame>(|style, _, _, cx| style.bg(with_alpha(cx.theme().foreground, 0.06)))
-            .on_drop(cx.listener(|app, dragged: &DraggedGame, _, cx| app.pin_dropped(&dragged.id, cx)))
+            .on_drop(cx.listener(|app, dragged: &DraggedGame, window, cx| {
+                // The tile flies from where its poster was under the pointer.
+                let from = window.mouse_position() - dragged.cursor_offset.get() - point(px(0.), px(HOVER_LIFT));
+                app.pin_dropped(&dragged.id, from, cx)
+            }))
             .child(heading)
             .child(h_flex().px(px(GRID_MARGIN_X)).justify_center().child(body))
             .into_any_element()
     }
 
     /// A game dropped on the Pinned section: pins it (if it isn't already).
-    fn pin_dropped(&mut self, id: &str, cx: &mut Context<Self>) {
+    /// `from`: the window position of the dropped tile.
+    fn pin_dropped(&mut self, id: &str, from: Point<Pixels>, cx: &mut Context<Self>) {
         if self.settings.pinned.iter().any(|p| p == id) {
             return;
         }
         if let Some(game) = self.games.iter().find(|g| g.id == id).cloned() {
+            self.tile_places.borrow_mut().dropped = Some((game.id.clone(), from));
             self.toggle_pin(&game, cx);
         }
     }
 
     fn toggle_pin(&mut self, game: &Game, cx: &mut Context<Self>) {
-        self.pin_changes += 1;
-        self.moved.insert(game.id.clone(), self.pin_changes);
+        // The tiles move to their new places, and this game flies to its
+        // place. Without animations, they are at once in their new places.
+        self.moves += 1;
+        self.flight = (!cx.reduce_motion()).then(|| game.id.clone());
         if let Some(ix) = self.settings.pinned.iter().position(|id| *id == game.id) {
             self.settings.pinned.remove(ix);
             self.update_status.remove(&game.id);
@@ -445,7 +474,13 @@ impl MulchApp {
                     }
                     for command in commands {
                         match command {
-                            TrayCommand::Show => show_window(app.hwnd),
+                            TrayCommand::Show => {
+                                // The window opens again: the tiles come in again.
+                                if show_window(app.hwnd) {
+                                    app.entrance = (app.entrance.0 + 1, std::time::Instant::now());
+                                    cx.notify();
+                                }
+                            }
                             TrayCommand::Quit => cx.quit(),
                             TrayCommand::ToggleStartWithWindows => app.toggle_start_with_windows(),
                         }
@@ -767,8 +802,9 @@ impl MulchApp {
         cx.notify();
     }
 
-    /// A glass button whose height springs between resting, hovered and
-    /// pressed as the mouse moves over it and presses it.
+    /// A glass button that springs a little larger when the mouse is on it,
+    /// and a little smaller while it is pressed. Its slot keeps one size, so
+    /// nothing around it moves.
     #[allow(clippy::too_many_arguments)]
     fn glass(
         &self,
@@ -778,17 +814,58 @@ impl MulchApp {
         size: f32,
         danger: bool,
         dark: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let _ = (game_id, cx);
-        glass_button(which, content, size, danger, dark)
+        let which: ElementId = which.into();
+        let key = format!("{game_id}/{which}");
+        let scale = if self.pressed_button.as_ref() == Some(&key) {
+            BUTTON_PRESSED_SCALE
+        } else if self.hovered_button.as_ref() == Some(&key) {
+            BUTTON_HOVERED_SCALE
+        } else {
+            1.
+        };
+        let shown = spring(ElementId::Name(format!("glass-{key}").into()), size * scale, button_spring(cx), window, cx);
+        let (on_hover, on_down) = (key.clone(), key);
+        glass_button(which, content, shown, danger, dark)
+            .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
+                if *hovered {
+                    app.hovered_button = Some(on_hover.clone());
+                } else if app.hovered_button.as_ref() == Some(&on_hover) {
+                    app.hovered_button = None;
+                    app.pressed_button = None;
+                }
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |app, _, _, cx| {
+                    app.pressed_button = Some(on_down.clone());
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|app, _, _, cx| {
+                    app.pressed_button = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|app, _, _, cx| {
+                    app.pressed_button = None;
+                    cx.notify();
+                }),
+            )
     }
 
     /// Buttons over a hovered poster: Play, big, centred; below it Show in its
     /// launcher (one per launcher that has it), or for games the user added,
     /// Open in File Explorer and Remove from MulchLauncher (which asks again
     /// first, and leaves the game itself installed).
-    fn poster_actions(&self, game: &Game, size: (f32, f32), cx: &mut Context<Self>) -> Div {
+    fn poster_actions(&self, game: &Game, size: (f32, f32), window: &mut Window, cx: &mut Context<Self>) -> Div {
         let dark = cx.theme().mode.is_dark();
         let mut actions: Vec<AnyElement> = Vec::new();
         // One button per launcher that has the game (usually one; a game two
@@ -814,8 +891,9 @@ impl MulchApp {
                 }
                 None => Icon::new(IconName::ExternalLink).size(px(button_size * ICON_FILL)).into_any_element(),
             };
-            let button =
-                self.glass(&game.id, ("show-launcher", ix), content, button_size, false, dark, cx).on_mouse_down(
+            let button = self
+                .glass(&game.id, ("show-launcher", ix), content, button_size, false, dark, window, cx)
+                .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |app, _, window, cx| {
                         app.action_pressed = Some(std::time::Instant::now());
@@ -840,6 +918,7 @@ impl MulchApp {
                     button_size,
                     false,
                     dark,
+                    window,
                     cx,
                 )
                 .on_mouse_down(
@@ -865,6 +944,7 @@ impl MulchApp {
                     button_size,
                     confirming,
                     dark,
+                    window,
                     cx,
                 )
                 .on_mouse_down(
@@ -903,6 +983,7 @@ impl MulchApp {
                 GLASS_PLAY_BUTTON,
                 false,
                 dark,
+                window,
                 cx,
             )
             .on_mouse_down(
@@ -928,6 +1009,7 @@ impl MulchApp {
                 PIN_BUTTON,
                 false,
                 dark,
+                window,
                 cx,
             )
             .on_mouse_down(
@@ -1484,17 +1566,35 @@ impl MulchApp {
         let reveal = Presence::new(ElementId::Name(format!("actions-{}", game.id).into()), hovered)
             .transition(motion(cx, hovered))
             .sample(window, cx);
-        let actions =
-            reveal.should_render().then(|| self.poster_actions(game, (width, height), cx).opacity(reveal.progress));
+        let actions = reveal
+            .should_render()
+            .then(|| self.poster_actions(game, (width, height), window, cx).opacity(reveal.progress));
 
-        // Just pinned or unpinned: it fades in and rises into its new place.
-        let arrival = self.moved.get(&game.id).map(|change| {
-            Presence::new(ElementId::Name(format!("arrive-{}-{change}", game.id).into()), true)
-                .transition(arrival_motion(cx))
-                .sample(window, cx)
-                .progress
-        });
+        // Hovered, the poster springs up a little, with a deeper shadow. Its
+        // place in the grid stays the same.
+        let lift = spring(
+            ElementId::Name(format!("lift-{}", game.id).into()),
+            if hovered { HOVER_LIFT } else { 0. },
+            lift_spring(cx),
+            window,
+            cx,
+        );
+        // As the window opens, the tiles fade in and rise into place, one
+        // after the other.
+        let entrance = self.entrance_progress(ix, game, window, cx);
         let rise = f32::from(cx.theme().motion_tokens().distance_medium.to_pixels(window.rem_size()));
+        // The update badge pops in when it first shows.
+        let badge = self.update_status.get(&game.id).filter(|s| s.is_busy() && self.is_pinned(game)).map(|status| {
+            let pop = spring_from(
+                ElementId::Name(format!("badge-pop-{}", game.id).into()),
+                BADGE_POP_FROM,
+                1.,
+                pop_spring(cx),
+                window,
+                cx,
+            );
+            status_badge(&game.id, status, CORNER_BADGE * pop, cx.theme().mode.is_dark(), cx.reduce_motion())
+        });
         let theme = cx.theme();
         let poster = div().absolute().top_0().left_0().size_full().rounded(px(TILE_RADIUS)).bg(theme.muted).child(
             if self.art_pending.contains(&game.id) && !matches!(game.art, Some(Art::Cover(_))) {
@@ -1517,13 +1617,26 @@ impl MulchApp {
             .then(|| text_width(&game.name, window, cx) - width)
             .filter(|o| *o > 0.)
             .map(|o| o + MARQUEE_END_ROOM);
-        div()
-            .id(("game", ix))
-            .on_drag(DraggedGame { id: game.id.clone(), name: game.name.clone() }, |dragged, _, _, cx| {
+        let dragged = DraggedGame {
+            id: game.id.clone(),
+            game: game.clone(),
+            backdrops: match &game.art {
+                Some(Art::Icon(icon)) => {
+                    self.backdrops.get(icon).map(|b| (icon.clone(), b.clone())).into_iter().collect()
+                }
+                _ => HashMap::new(),
+            },
+            width,
+            cursor_offset: Rc::default(),
+        };
+        let tile = div()
+            .id(ElementId::Name(format!("game-{}", game.id).into()))
+            .on_drag(dragged, |dragged, cursor_offset, _, cx| {
+                dragged.cursor_offset.set(cursor_offset);
                 cx.new(|_| dragged.clone())
             })
             .relative()
-            .when_some(arrival, |tile, shown| tile.opacity(shown).top(px(rise * (1. - shown))))
+            .when_some(entrance, |tile, shown| tile.opacity(shown).top(px(rise * (1. - shown))))
             .w(px(width))
             .on_hover({
                 let id = game.id.clone();
@@ -1533,9 +1646,13 @@ impl MulchApp {
                     } else if app.hovered_tile == Some(ix) {
                         app.hovered_tile = None;
                     }
-                    // Moving away cancels a half-done remove.
+                    // Moving away cancels a half-done remove, and ends a
+                    // press on its buttons.
                     if !*hovered && app.confirm_remove.as_deref() == Some(id.as_str()) {
                         app.confirm_remove = None;
+                    }
+                    if !*hovered {
+                        app.pressed_button = None;
                     }
                     cx.notify();
                 })
@@ -1553,27 +1670,36 @@ impl MulchApp {
             .child(
                 div()
                     .relative()
+                    .top(px(-lift))
                     .w(px(width))
                     .h(px(height))
                     .overflow_hidden()
                     .rounded(px(TILE_RADIUS))
                     .bg(theme.muted)
+                    .when(lift > 0., |poster| poster.shadow(poster_shadow(lift / HOVER_LIFT)))
                     .child(poster),
             )
             // A pinned game's pin, while not hovered (hovered, the pin button shows).
             .when(!hovered && self.is_pinned(game), |tile| {
                 let dark = cx.theme().mode.is_dark();
-                tile.child(div().absolute().top(px(PIN_INSET)).right(px(PIN_INSET)).child(pin_badge(dark)))
+                tile.child(div().absolute().top(px(PIN_INSET - lift)).right(px(PIN_INSET)).child(pin_badge(dark)))
             })
             // The buttons sit above the poster, not clipped to its edges.
             .children(actions.map(|actions| {
-                deferred(div().absolute().top_0().left_0().w(px(width)).h(px(height)).child(actions)).with_priority(1)
+                deferred(div().absolute().top(px(-lift)).left_0().w(px(width)).h(px(height)).child(actions))
+                    .with_priority(1)
             }))
             // How a pinned game's update is going, top left. Above the
             // buttons (painted after them), so it shows while hovered too.
-            .children(self.update_status.get(&game.id).filter(|s| s.is_busy() && self.is_pinned(game)).map(|status| {
-                let badge = status_badge(&game.id, status, cx.theme().mode.is_dark(), cx.reduce_motion());
-                deferred(div().absolute().top(px(PIN_INSET)).left(px(PIN_INSET)).child(badge)).with_priority(1)
+            .children(badge.map(|badge| {
+                deferred(
+                    div()
+                        .absolute()
+                        .top(px(PIN_INSET - lift))
+                        .left(px(PIN_INSET))
+                        .child(glass_slot(CORNER_BADGE, badge)),
+                )
+                .with_priority(1)
             }))
             .child({
                 // One line, cut short with "…"; while hovered, a name that's cut
@@ -1589,8 +1715,65 @@ impl MulchApp {
                     None => line.child(div().truncate().text_center().child(game.name.clone())),
                 }
             })
-            .h(px(height + LABEL_HEIGHT))
-            .into_any_element()
+            .h(px(height + LABEL_HEIGHT));
+        // A pin or an unpin moves the tile from its old place to its new one.
+        let shifted = self.shifted(game.id.clone(), tile);
+        if self.flight.as_ref() == Some(&game.id) {
+            // The game pinned or unpinned flies above everything else (and
+            // out of the bar or the library that clips it) to its new place.
+            div().w(px(width)).h(px(height + LABEL_HEIGHT)).child(deferred(shifted).with_priority(2)).into_any_element()
+        } else {
+            shifted.into_any_element()
+        }
+    }
+
+    /// `child`, which moves from its old place to its new one when a pin or
+    /// an unpin moves it. `id` names it among everything that moves.
+    fn shifted(&self, id: String, child: impl IntoElement) -> Shift {
+        Shift {
+            id,
+            places: self.tile_places.clone(),
+            moves: self.moves,
+            frame: self.frame,
+            left: self.move_left,
+            child: child.into_any_element(),
+        }
+    }
+
+    /// How far into the window's opening entrance a tile is (0 to 1), or
+    /// None after the entrance. Only the first tiles wait in turn, so the
+    /// entrance stays short.
+    fn entrance_progress(&self, ix: usize, game: &Game, window: &mut Window, cx: &mut Context<Self>) -> Option<f32> {
+        let (number, started) = self.entrance;
+        let tokens = cx.theme().motion_tokens();
+        let stagger = Stagger::new(tokens.duration_fast / 4, StaggerOrigin::First);
+        let count = self.games.len().min(ENTRANCE_STAGGERED);
+        let length = stagger.delay(count, count) + tokens.duration_slow + ENTRANCE_ROOM;
+        if started.elapsed() > length {
+            return None;
+        }
+        let transition = Transition::new(tokens.duration_slow)
+            .easing(tokens.easing_enter.clone())
+            .delay(stagger.delay(ix.min(count), count));
+        let id = ElementId::Name(format!("enter-{number}-{}", game.id).into());
+        Some(Presence::new(id, true).transition(transition).sample(window, cx).progress)
+    }
+
+    /// Advances a pin's or an unpin's move by one frame, and keeps how much
+    /// of it is left (1 at the start, 0 at the end). The kit's spring times
+    /// it, with a slight overshoot at the end.
+    fn advance_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.frame += 1;
+        if self.flight.is_none() {
+            self.move_left = 0.;
+            return;
+        }
+        let id = ElementId::NamedInteger("tile-move".into(), u64::from(self.moves));
+        let left = spring_from(id, MOVE_SCALE, 0., flight_spring(cx), window, cx) / MOVE_SCALE;
+        if left == 0. {
+            self.flight = None;
+        }
+        self.move_left = left;
     }
 }
 
@@ -1602,26 +1785,56 @@ fn motion(cx: &App, entering: bool) -> Transition {
     Transition::new(tokens.duration_fast).easing(easing)
 }
 
-/// A game being dragged (onto the Pinned section), and what follows the pointer.
+/// A game being dragged (onto the Pinned section). Its poster and its name
+/// follow the pointer, lifted as a hovered poster is.
 #[derive(Clone)]
 struct DraggedGame {
     id: String,
-    name: String,
+    game: Game,
+    /// The game's backdrop, if it has one (by its icon), for `artwork`.
+    backdrops: HashMap<PathBuf, PathBuf>,
+    /// The tile's width.
+    width: f32,
+    /// Where the pointer is on the tile, set when the drag starts. Shared,
+    /// because the drop gets the value from before the drag started.
+    cursor_offset: Rc<std::cell::Cell<Point<Pixels>>>,
 }
 
 impl Render for DraggedGame {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        div()
-            .px_3()
-            .py_1()
-            .rounded_full()
-            .bg(theme.background)
-            .border_1()
-            .border_color(theme.border)
-            .text_sm()
-            .font_medium()
-            .child(self.name.clone())
+        let (width, height) = (self.width, self.width * COVER_ASPECT);
+        v_flex()
+            .w(px(width))
+            .items_center()
+            .text_color(theme.foreground)
+            .child(
+                div()
+                    .relative()
+                    .top(px(-HOVER_LIFT))
+                    .w(px(width))
+                    .h(px(height))
+                    .rounded(px(TILE_RADIUS))
+                    .overflow_hidden()
+                    .bg(theme.muted)
+                    .shadow(poster_shadow(DRAG_SHADOW))
+                    .child(artwork(&self.game, width, &self.backdrops)),
+            )
+            .child(
+                div()
+                    .mt_2()
+                    .max_w(px(width))
+                    .px_3()
+                    .py(px(2.))
+                    .rounded_full()
+                    .bg(theme.background)
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_sm()
+                    .font_medium()
+                    .truncate()
+                    .child(self.game.name.clone()),
+            )
     }
 }
 
@@ -1630,11 +1843,190 @@ const DROP_ZONE_HEIGHT: f32 = 88.;
 const DROP_ZONE_WIDTH: f32 = 560.;
 const PIN_HINT: &str = "Pin a game, or drag one here, to keep it up to date";
 
-/// The theme's default motion for a bigger change: a tile that moves to
-/// another group, or a group that appears.
-fn arrival_motion(cx: &App) -> Transition {
-    let tokens = cx.theme().motion_tokens();
-    Transition::new(tokens.duration_slow).easing(tokens.easing_enter.clone())
+/// How far a hovered poster rises (px).
+const HOVER_LIFT: f32 = 6.;
+/// How deep a dragged poster's shadow is, where a hovered poster's is 1.
+const DRAG_SHADOW: f32 = 1.6;
+/// A poster button's size when hovered and when pressed, where resting is 1.
+const BUTTON_HOVERED_SCALE: f32 = 1.08;
+const BUTTON_PRESSED_SCALE: f32 = 0.92;
+/// The update badge's size as it starts to pop in, where its full size is 1.
+const BADGE_POP_FROM: f32 = 0.4;
+/// The tiles that come in one after the other as the window opens (the rest
+/// come in with the last of them), and time to spare after the entrance.
+const ENTRANCE_STAGGERED: usize = 24;
+const ENTRANCE_ROOM: std::time::Duration = std::time::Duration::from_millis(300);
+/// A move's spring runs from this value to 0, so that the spring's settling
+/// tolerance (in the value's units) is a small part of the way.
+const MOVE_SCALE: f32 = 1000.;
+
+/// A hovered poster's shadow: `depth` 0 is none, 1 is a hovered poster's.
+fn poster_shadow(depth: f32) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: gpui_kit::black().opacity(0.3 * depth.min(1.)),
+        offset: point(px(0.), px(4. + 6. * depth)),
+        blur_radius: px(8. + 12. * depth),
+        spread_radius: px(0.),
+        inset: false,
+    }]
+}
+
+/// The springs, from the theme's motion tokens. The kit holds each at its
+/// target when Windows' animation effects are off.
+///
+/// A pin's or an unpin's move: the theme's move spring, with a slight overshoot.
+fn flight_spring(cx: &App) -> Spring {
+    cx.theme().motion_tokens().spring_move.with_damping(0.72)
+}
+
+/// A hovered poster's lift: the theme's control spring, with a little bounce.
+fn lift_spring(cx: &App) -> Spring {
+    cx.theme().motion_tokens().spring_control.with_damping(0.6).with_epsilon(0.05)
+}
+
+/// A poster button's size: the theme's control spring, springy.
+fn button_spring(cx: &App) -> Spring {
+    cx.theme().motion_tokens().spring_control.with_damping(0.5).with_epsilon(0.05)
+}
+
+/// The update badge's pop: the theme's control spring, with a bounce.
+fn pop_spring(cx: &App) -> Spring {
+    cx.theme().motion_tokens().spring_control.with_damping(0.45).with_epsilon(0.005)
+}
+
+/// The kit's spring toward `to`, but the first time it sees `id` it starts at
+/// `from` (the kit's own spring starts at rest on its first target). Call it
+/// each frame while the value shows: after a frame without it, it starts again.
+fn spring_from(id: ElementId, from: f32, to: f32, policy: Spring, window: &mut Window, cx: &mut App) -> f32 {
+    let started = window.use_keyed_state(ElementId::from((id.clone(), "started")), cx, |_, _| false);
+    if !*started.read(cx) {
+        started.update(cx, |started, _| *started = true);
+        spring((id.clone(), "value"), from, policy, window, cx);
+    }
+    spring((id, "value"), to, policy, window, cx)
+}
+
+/// Each tile's place on screen in the last frame.
+#[derive(Default)]
+struct TilePlaces {
+    tiles: HashMap<String, TilePlace>,
+    /// A game just dropped on the Pinned bar, and where its tile was under
+    /// the pointer (window position): it flies from there.
+    dropped: Option<(String, Point<Pixels>)>,
+}
+
+struct TilePlace {
+    /// Its place in the layout (window position).
+    origin: Point<Pixels>,
+    /// Where its move started, from its place in the layout.
+    offset: Point<Pixels>,
+    /// The move it is in, and how much of it was left.
+    moves: u32,
+    left: f32,
+    /// The frame it was last drawn in.
+    frame: u64,
+}
+
+/// A tile that goes from its old place on screen to its new one when a pin
+/// or an unpin moves it. It shows at its place in the layout plus the part
+/// of the way that is left (`left`, 1 to 0). Only its painted place moves;
+/// the layout does not.
+struct Shift {
+    id: String,
+    places: Rc<RefCell<TilePlaces>>,
+    /// The move now (see `MulchApp::moves`), the frame, and how much of the move is left.
+    moves: u32,
+    frame: u64,
+    left: f32,
+    child: AnyElement,
+}
+
+impl Shift {
+    /// How far from its place in the layout (`origin`) to paint the tile now.
+    fn offset(&self, origin: Point<Pixels>) -> Point<Pixels> {
+        let mut places = self.places.borrow_mut();
+        let dropped = places.dropped.take_if(|(id, _)| *id == self.id).map(|(_, from)| from);
+        let place = places.tiles.entry(self.id.clone()).or_insert(TilePlace {
+            origin,
+            offset: Point::default(),
+            moves: self.moves,
+            left: 0.,
+            frame: self.frame,
+        });
+        if place.moves != self.moves {
+            // A new move: start from where it showed in the last frame (or
+            // where it was dropped). A tile not drawn in the last frame has
+            // no old place, and is at once at its new one.
+            let (x, y) = (f32::from(place.offset.x) * place.left, f32::from(place.offset.y) * place.left);
+            let shown = place.origin + point(px(x), px(y));
+            let from = dropped.or((place.frame + 1 == self.frame).then_some(shown));
+            place.offset = from.map_or(Point::default(), |from| from - origin);
+            place.moves = self.moves;
+        }
+        place.origin = origin;
+        place.left = self.left;
+        place.frame = self.frame;
+        point(px(f32::from(place.offset.x) * self.left), px(f32::from(place.offset.y) * self.left))
+    }
+}
+
+impl IntoElement for Shift {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for Shift {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let offset = self.offset(bounds.origin);
+        window.with_element_offset(offset, |window| {
+            self.child.prepaint(window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
 }
 
 /// A click on a tile this soon after one of its buttons was pressed belongs to the button.
@@ -1828,15 +2220,20 @@ fn hide_window(hwnd: Option<isize>) {
     }
 }
 
-/// Shows the window again (as it was, if it was minimised) and brings it to the front.
-fn show_window(hwnd: Option<isize>) {
+/// Shows the window again (as it was, if it was minimised) and brings it to
+/// the front. True if the window was hidden.
+fn show_window(hwnd: Option<isize>) -> bool {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow};
-    let Some(hwnd) = hwnd else { return };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    };
+    let Some(hwnd) = hwnd else { return false };
     let hwnd = HWND(hwnd as _);
     unsafe {
+        let hidden = !IsWindowVisible(hwnd).as_bool();
         let _ = ShowWindow(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
         let _ = SetForegroundWindow(hwnd);
+        hidden
     }
 }
 
@@ -1948,7 +2345,7 @@ const SIZE_PILL_GAP: f32 = 10.;
 /// A small round badge for a pinned game's update: a pulsing download arrow
 /// while an update waits, a spinner (or the percent) while it updates, a
 /// clock while it waits for the game to close. The tooltip says it in full.
-fn status_badge(game_id: &str, status: &Status, dark: bool, still: bool) -> Stateful<Div> {
+fn status_badge(game_id: &str, status: &Status, size: f32, dark: bool, still: bool) -> Stateful<Div> {
     let (fill, ink, edge) = badge_colors(dark);
     let icon = |path: &'static str| Icon::empty().path(path).size(px(CORNER_BADGE * ICON_FILL)).into_any_element();
     let content = match status {
@@ -1970,7 +2367,7 @@ fn status_badge(game_id: &str, status: &Status, dark: bool, still: bool) -> Stat
     };
     let badge = div()
         .id(ElementId::Name(format!("update-status-{game_id}").into()))
-        .size(px(CORNER_BADGE))
+        .size(px(size))
         .flex()
         .items_center()
         .justify_center()
@@ -2310,6 +2707,7 @@ impl Render for MulchApp {
             window.defer(cx, move |window, cx| open_restart_prompt(app, game, launcher, platform, window, cx));
         }
         self.update_min_width(window, cx);
+        self.advance_move(window, cx);
         let viewport = window.viewport_size();
         // Pinned games sit in a bar of their own above the library (always in
         // view); the library lays out the rest.
@@ -2350,15 +2748,20 @@ impl Render for MulchApp {
             sections.push(
                 v_flex()
                     .gap(px(GRID_GAP))
+                    // The lines and the headings move with the tiles.
                     .when(section_ix > 0, |this| {
-                        this.child(div().h(px(1.)).w(px(window_width)).ml(px(-line_offset)).bg(cx.theme().border))
+                        let line = div().h(px(1.)).w(px(window_width)).ml(px(-line_offset)).bg(cx.theme().border);
+                        this.child(self.shifted(format!("line-{}", section.group), line))
                     })
                     .child(
-                        v_flex()
-                            .h(px(HEADING_HEIGHT))
-                            .justify_center()
-                            .items_center()
-                            .child(div().text_xl().font_bold().child(GROUP_NAMES[section.group])),
+                        self.shifted(
+                            format!("heading-{}", section.group),
+                            v_flex()
+                                .h(px(HEADING_HEIGHT))
+                                .justify_center()
+                                .items_center()
+                                .child(div().text_xl().font_bold().child(GROUP_NAMES[section.group])),
+                        ),
                     )
                     .children(rows),
             );
