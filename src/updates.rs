@@ -227,12 +227,14 @@ impl SteamWrites {
 }
 
 /// Whether the user can be disturbed: Windows says it accepts
-/// notifications (no full-screen app, game, presentation or quiet time).
-/// An error counts as busy.
+/// notifications (no full-screen app, game, presentation or quiet time), or
+/// the user is away (the PC is locked or shows its screen saver), which is the
+/// best time to restart a launcher. An error counts as busy.
 fn accepts_notifications(
     state: windows::core::Result<windows::Win32::UI::Shell::QUERY_USER_NOTIFICATION_STATE>,
 ) -> bool {
-    state.is_ok_and(|state| state == windows::Win32::UI::Shell::QUNS_ACCEPTS_NOTIFICATIONS)
+    use windows::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, QUNS_NOT_PRESENT};
+    state.is_ok_and(|state| state == QUNS_ACCEPTS_NOTIFICATIONS || state == QUNS_NOT_PRESENT)
 }
 
 fn user_is_free() -> bool {
@@ -1338,8 +1340,12 @@ mod tests {
 
     #[test]
     fn launchers_start_only_when_the_user_is_free() {
-        use windows::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN};
+        use windows::Win32::UI::Shell::{
+            QUNS_ACCEPTS_NOTIFICATIONS, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_RUNNING_D3D_FULL_SCREEN,
+        };
         assert!(accepts_notifications(Ok(QUNS_ACCEPTS_NOTIFICATIONS)));
+        // Locked or screen saver: the user is away.
+        assert!(accepts_notifications(Ok(QUNS_NOT_PRESENT)));
         assert!(!accepts_notifications(Ok(QUNS_BUSY)));
         assert!(!accepts_notifications(Ok(QUNS_RUNNING_D3D_FULL_SCREEN)));
         assert!(!accepts_notifications(Err(windows::core::Error::empty())));
