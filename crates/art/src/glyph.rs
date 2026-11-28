@@ -4,14 +4,17 @@
 //! Most launcher icons are a logo on a coloured tile or disc (Xbox's X on
 //! green, EA on blue): the glyph is the logo, the parts that stand out from
 //! that background colour. Icons with no single background (a logo on
-//! transparency) become their whole shape.
+//! transparency) become their whole shape. So do icons whose "logo" is only
+//! a change of hue, not of brightness: GOG Galaxy's ring is a purple to
+//! magenta gradient, and its magenta end alone made an arc that looked like
+//! a loading spinner.
 
 use image::{Rgba, RgbaImage};
 use std::path::{Path, PathBuf};
 
 /// The glyph of `icon` in `ink` (RGB), cached next to it. None if unreadable.
 pub fn glyph(icon: &Path, ink: [u8; 3]) -> Option<PathBuf> {
-    let name = format!("{}-glyph3-{:02x}{:02x}{:02x}.png", icon.file_stem()?.to_string_lossy(), ink[0], ink[1], ink[2]);
+    let name = format!("{}-glyph4-{:02x}{:02x}{:02x}.png", icon.file_stem()?.to_string_lossy(), ink[0], ink[1], ink[2]);
     let out = icon.with_file_name(name);
     if out.is_file() {
         return Some(out);
@@ -55,9 +58,11 @@ fn make_glyph(image: &RgbaImage, ink: [u8; 3]) -> RgbaImage {
         let alpha = (coverage * strength * 255.) as u8;
         out.put_pixel(x, y, Rgba([ink[0], ink[1], ink[2], alpha]));
     }
-    // Icons that are just a shape on transparency (nothing stood out inside):
-    // use the whole shape.
-    if out.pixels().filter(|p| p[3] > 128).count() < 20 {
+    // Icons that are just a shape on transparency (nothing stood out inside),
+    // or whose "logo" is only another hue of their colour: use the whole shape.
+    if out.pixels().filter(|p| p[3] > 128).count() < 20
+        || background.is_some_and(|bg| !logo_stands_out(image, &out, bg))
+    {
         for (x, y, p) in image.enumerate_pixels() {
             out.put_pixel(x, y, Rgba([ink[0], ink[1], ink[2], p[3]]));
         }
@@ -139,6 +144,24 @@ fn dominant_colour(image: &RgbaImage) -> Option<[f32; 3]> {
     (opaque > 0 && count as f32 / opaque as f32 > 0.3).then(|| sum.map(|c| c / count as f32))
 }
 
+/// Whether the inked pixels of `glyph` are clearly lighter or darker than
+/// the background colour `bg`. A real logo is (median 0.6 to 0.8 on this
+/// PC's launcher icons); one end of a colour gradient is not (GOG: 0.09).
+fn logo_stands_out(image: &RgbaImage, glyph: &RgbaImage, bg: [f32; 3]) -> bool {
+    let bg_luminance = 0.2126 * bg[0] + 0.7152 * bg[1] + 0.0722 * bg[2];
+    let mut contrasts: Vec<f32> = image
+        .pixels()
+        .zip(glyph.pixels())
+        .filter(|(p, g)| p[3] > 200 && g[3] > 128)
+        .map(|(p, _)| (luminance(p) - bg_luminance).abs())
+        .collect();
+    if contrasts.is_empty() {
+        return false;
+    }
+    contrasts.sort_by(f32::total_cmp);
+    contrasts[contrasts.len() / 2] > 0.25
+}
+
 fn distance(p: &Rgba<u8>, bg: [f32; 3]) -> f32 {
     let d: f32 = (0..3).map(|k| (p[k] as f32 / 255. - bg[k]).powi(2)).sum();
     d.sqrt()
@@ -160,5 +183,27 @@ mod tests {
         let glyph = make_glyph(&tile, [0, 0, 0]);
         assert_eq!(glyph.get_pixel(16, 16)[3], 255);
         assert_eq!(glyph.get_pixel(2, 2)[3], 0);
+    }
+
+    #[test]
+    fn a_ring_in_a_colour_gradient_keeps_its_whole_shape() {
+        // A ring on transparency, as GOG Galaxy's icon: one purple on its
+        // bottom right half (the "background" colour), shading to magenta
+        // towards the top left. Magenta is no lighter than the purple.
+        let size = 64;
+        let mut ring = RgbaImage::new(size, size);
+        for (x, y, p) in ring.enumerate_pixels_mut() {
+            let r = ((x as f32 - 31.5).powi(2) + (y as f32 - 31.5).powi(2)).sqrt();
+            if (20.0..31.0).contains(&r) {
+                let t = (1. - (x + y) as f32 / size as f32).max(0.);
+                *p = Rgba([(100. + 110. * t) as u8, 0, (220. - 20. * t) as u8, 255]);
+            }
+        }
+        let glyph = make_glyph(&ring, [255, 255, 255]);
+        // Every part of the ring is ink, not only its magenta end.
+        for (x, y) in [(10, 10), (53, 53), (32, 4), (4, 32)] {
+            assert_eq!(glyph.get_pixel(x, y)[3], 255, "at {x},{y}");
+        }
+        assert_eq!(glyph.get_pixel(32, 32)[3], 0);
     }
 }
