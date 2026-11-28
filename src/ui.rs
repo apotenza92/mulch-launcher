@@ -1790,10 +1790,10 @@ const SIZE_PILL_GAP: f32 = 10.;
 /// clock while it waits for the game to close. The tooltip says it in full.
 fn status_badge(game_id: &str, status: &Status, dark: bool) -> Stateful<Div> {
     let (fill, ink, edge) = badge_colors(dark);
-    let icon = |path: &'static str| Icon::empty().path(path).size(px(SIZE_PILL_HEIGHT * 0.58)).into_any_element();
+    let icon = |path: &'static str| Icon::empty().path(path).size(px(CORNER_BADGE * ICON_FILL)).into_any_element();
     let content = match status {
         Status::Updating(Some(percent)) => {
-            div().text_size(px(9.)).font_bold().child(format!("{percent}")).into_any_element()
+            div().text_size(px(10.)).font_bold().child(format!("{percent}")).into_any_element()
         }
         Status::Updating(None) => Spinner::new().xsmall().color(ink).into_any_element(),
         Status::WaitingForGame => icon("mulch/clock.svg"),
@@ -1808,7 +1808,7 @@ fn status_badge(game_id: &str, status: &Status, dark: bool) -> Stateful<Div> {
     };
     let badge = div()
         .id(ElementId::Name(format!("update-status-{game_id}").into()))
-        .size(px(SIZE_PILL_HEIGHT))
+        .size(px(CORNER_BADGE))
         .flex()
         .items_center()
         .justify_center()
@@ -1835,7 +1835,7 @@ fn pin_badge(dark: bool) -> Div {
         (gpui_kit::white(), shade(0.15), shade(0.85))
     };
     div()
-        .size(px(SIZE_PILL_HEIGHT))
+        .size(px(CORNER_BADGE))
         .flex()
         .items_center()
         .justify_center()
@@ -1844,10 +1844,13 @@ fn pin_badge(dark: bool) -> Div {
         .border_1()
         .border_color(edge)
         .text_color(ink)
-        .child(Icon::empty().path("mulch/pin-filled.svg").size(px(SIZE_PILL_HEIGHT * 0.58)))
+        .child(Icon::empty().path("mulch/pin-filled.svg").size(px(CORNER_BADGE * ICON_FILL)))
 }
-/// The pin button's size, and its distance (and the pin mark's) from the poster's corner.
-const PIN_BUTTON: f32 = 34.;
+/// The size of the pin (button while hovered, mark otherwise) and of the
+/// update badge, one size so nothing jumps on hover; and their distance
+/// from the poster's corners.
+const CORNER_BADGE: f32 = 28.;
+const PIN_BUTTON: f32 = CORNER_BADGE;
 const PIN_INSET: f32 = 8.;
 
 /// A button's slot (only the button itself takes the mouse).
