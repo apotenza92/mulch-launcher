@@ -1,6 +1,6 @@
-//! The main window: a slim title bar, a toolbar (the theme and Add a game),
-//! every detected game as a tile, grouped by when it was last played and
-//! sized so they all fit if they can, and a bottom bar of launchers and chat apps.
+//! The main window: a slim title bar, every detected game as a tile, grouped
+//! by when it was last played, and a bottom bar with Settings, the launchers
+//! and chat apps, and Add a game.
 
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::notification::Notification;
@@ -45,13 +45,13 @@ pub fn run(hidden: bool) {
         finish_theme(cx);
 
         let options = WindowOptions {
-            // Our own slim title bar (see `title_bar`), with the toolbar under
-            // it. The title is still set for the taskbar and Alt+Tab.
+            // Our own slim title bar (see `title_bar`). The title is still
+            // set for the taskbar and Alt+Tab.
             titlebar: Some(TitlebarOptions { title: Some(APP_NAME.into()), ..TitleBar::title_bar_options() }),
             app_owns_titlebar_drag: true,
             window_background: WindowBackgroundAppearance::Opaque,
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, default_window_size(cx), cx))),
-            // The width also grows to fit the toolbar (see `update_min_width`).
+            // The width also grows to fit the bottom bar (see `update_min_width`).
             window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(360.))),
             app_id: Some(APP_NAME.into()),
             show: !hidden,
@@ -1127,9 +1127,9 @@ impl MulchApp {
             .into_any_element()
     }
 
-    /// The bar under the title bar, always showing: the theme on the left,
-    /// Add a game on the right. (The library re-checks itself.)
-    fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The bar at the bottom of the window: Settings on the left, the
+    /// launchers and chat apps in the centre, Add a game on the right.
+    fn bottom_bar(&self, dialog_open: bool, cx: &mut Context<Self>) -> AnyElement {
         let add = quick_tooltip(
             "add-game-tip",
             "Add game manually",
@@ -1142,43 +1142,34 @@ impl MulchApp {
             bar_button("settings", Icon::empty().path("mulch/settings.svg"), cx)
                 .on_mouse_down(MouseButton::Left, cx.listener(|app, _, window, cx| app.open_settings(window, cx))),
         );
-        h_flex()
-            .h(px(TOOLBAR_HEIGHT))
-            .flex_shrink_0()
-            // A line under it, like the title bar's.
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .px(px(GRID_MARGIN_X))
-            .items_center()
-            .justify_between()
-            .child(settings)
-            .child(add)
-            .into_any_element()
-    }
-
-    /// The bar at the bottom of the window: the launchers and chat apps,
-    /// centred. Not shown when none are installed.
-    fn bottom_bar(&self, dialog_open: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.launchers.is_empty() && self.social.is_empty() {
-            return None;
-        }
         let theme = cx.theme();
         let (background, border) = (theme.background, theme.border);
+        // The two buttons are the same width, so the launchers are centred.
         let bar = h_flex()
             .size_full()
             .bg(background)
-            // A line over it, to match the toolbar.
             .border_t_1()
             .border_color(border)
             .px(px(GRID_MARGIN_X))
+            .gap(px(BOTTOM_BAR_GAP))
             .items_center()
-            .justify_center()
-            .child(self.launcher_row(cx));
+            .child(settings)
+            .child(h_flex().flex_1().justify_center().child(self.launcher_row(cx)))
+            .child(add);
         // Deferred above a hovered tile's buttons (also deferred, so not
         // clipped by the library), which can reach down past its bottom edge.
         // Not while a dialog is open: the dialog (deferred too) must stay on top.
         let bar = if dialog_open { bar.into_any_element() } else { deferred(bar).with_priority(2).into_any_element() };
-        Some(div().h(px(TOOLBAR_HEIGHT)).flex_shrink_0().child(bar).into_any_element())
+        div().h(px(TOOLBAR_HEIGHT)).flex_shrink_0().child(bar).into_any_element()
+    }
+
+    /// The narrowest the bottom bar can be with everything in it.
+    fn bottom_bar_width(&self) -> f32 {
+        let icons = self.launchers.len() + self.social.len();
+        let row = icons as f32 * LAUNCHER_SIZE
+            + icons.saturating_sub(1) as f32 * LAUNCHER_GAP
+            + if self.social.is_empty() { 0. } else { LAUNCHER_SIZE / 2. + LAUNCHER_GAP };
+        GRID_MARGIN_X * 2. + 2. * (LAUNCHER_SIZE + BOTTOM_BAR_GAP) + row
     }
     /// Applies the chosen theme (for "same as Windows", whichever Windows is using).
     fn apply_theme(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1244,7 +1235,7 @@ impl MulchApp {
         }
         if let Some(hwnd) = self.hwnd {
             crate::window_size::set_snap(GRID_MARGIN_X * 2., TILE_WIDTH + GRID_GAP, GRID_GAP);
-            crate::window_size::set_min(hwnd, MIN_WINDOW_WIDTH);
+            crate::window_size::set_min(hwnd, MIN_WINDOW_WIDTH.max(self.bottom_bar_width()));
         }
     }
 
@@ -1367,7 +1358,7 @@ impl MulchApp {
             self.social.iter().enumerate().map(|(ix, app)| self.launcher_icon(("social", ix), app, cx)).collect();
         h_flex()
             .justify_center()
-            .gap_1()
+            .gap(px(LAUNCHER_GAP))
             .children(launchers)
             .when(!social.is_empty(), |row| row.child(div().w(px(LAUNCHER_SIZE / 2.))))
             .children(social)
@@ -1569,7 +1560,7 @@ fn default_window_size(cx: &App) -> gpui_kit::Size<Pixels> {
     let width = GRID_MARGIN_X * 2. + grid_width(COLUMNS, tile);
     let row = tile * COVER_ASPECT + LABEL_HEIGHT;
     let height = TITLE_BAR_HEIGHT
-        + 2. * TOOLBAR_HEIGHT
+        + TOOLBAR_HEIGHT
         + GRID_PADDING
         + GROUPS * (HEADING_HEIGHT + GRID_GAP)
         + (GROUPS - 0.5) * row
@@ -1647,8 +1638,12 @@ fn launcher_glyph(name: &str, icon: Option<PathBuf>, muted: Hsla) -> AnyElement 
 }
 /// A launcher button's size, and its icon's.
 const LAUNCHER_SIZE: f32 = 36.;
+/// Space between launcher icons.
+const LAUNCHER_GAP: f32 = 4.;
+/// Space between the bottom bar's buttons and the launcher icons.
+const BOTTOM_BAR_GAP: f32 = 8.;
 const LAUNCHER_ICON: f32 = 26.;
-/// The bar under the title bar, and the bar at the bottom.
+/// The bar at the bottom.
 const TOOLBAR_HEIGHT: f32 = 48.;
 
 /// Tooltips show after this long (the UI kit's buttons wait half a second).
@@ -2096,7 +2091,6 @@ impl Render for MulchApp {
         let viewport = window.viewport_size();
         let layout = grid_layout(&self.recency_groups(), f32::from(viewport.width) - GRID_MARGIN_X * 2.);
         let title_bar = self.title_bar(cx);
-        let toolbar = self.toolbar(cx);
         let bottom_bar = self.bottom_bar(window.has_active_dialog(cx), cx);
         // Rows built explicitly (rather than by wrapping) so each group starts a new row.
         let mut tiles: Vec<AnyElement> =
@@ -2157,7 +2151,6 @@ impl Render for MulchApp {
             .size_full()
             .children(add_panel)
             .child(title_bar)
-            .child(toolbar)
             .child(
                 div()
                     .id("library")
@@ -2195,6 +2188,6 @@ impl Render for MulchApp {
                             .children(sections),
                     ),
             )
-            .children(bottom_bar)
+            .child(bottom_bar)
     }
 }
