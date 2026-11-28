@@ -7,7 +7,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::theme::{ActiveTheme, Theme, ThemeMode};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{WindowExt, *};
+use gpui_kit::component::{WindowExt, setting, *};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use mulch_art as art;
@@ -24,10 +24,8 @@ use mulch_launcher::updates::{self, Status, Updater};
 use mulch_manual as manual;
 use mulch_posters as posters;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use crate::background::{self, Tray, TrayCommand};
@@ -115,8 +113,8 @@ struct MulchApp {
     measuring: bool,
     /// The theme the user chose (light, dark or following Windows), remembered.
     settings: Settings,
-    /// The theme button's tooltip text, read as it's drawn so it updates while showing.
-    theme_tip: Rc<Cell<&'static str>>,
+    /// Whether MulchLauncher starts with Windows (asked once, then kept here).
+    starts_with_windows: bool,
     /// The tray icon, which keeps the app running with its window closed.
     tray: Option<Tray>,
     /// Where each pinned game is with its updates.
@@ -164,7 +162,7 @@ impl MulchApp {
             social: Vec::new(),
             add_panel: None,
             settings: Settings::load(),
-            theme_tip: Rc::default(),
+            starts_with_windows: background::start_with_windows(),
             tray: Tray::new(),
             update_status: HashMap::new(),
             updater: Arc::default(),
@@ -365,10 +363,14 @@ impl MulchApp {
     }
 
     fn toggle_start_with_windows(&mut self) {
-        let wanted = !background::start_with_windows();
+        self.set_start_with_windows(!background::start_with_windows());
+    }
+
+    fn set_start_with_windows(&mut self, wanted: bool) {
         let result = background::set_start_with_windows(wanted);
+        self.starts_with_windows = background::start_with_windows();
         if let Some(tray) = &self.tray {
-            tray.set_start_with_windows(background::start_with_windows());
+            tray.set_start_with_windows(self.starts_with_windows);
         }
         if let Err(why) = result {
             show_window(self.hwnd);
@@ -1136,22 +1138,12 @@ impl MulchApp {
             bar_button("add-game", Icon::new(IconName::Plus), cx)
                 .on_mouse_down(MouseButton::Left, cx.listener(|app, _, _, cx| app.open_add_panel(cx))),
         );
-        let (theme_icon, theme_tip) = match self.settings.theme {
-            ThemeChoice::System => (Icon::empty().path("mulch/monitor.svg"), "Theme: same as Windows"),
-            ThemeChoice::Light => (Icon::new(IconName::Sun), "Theme: light"),
-            ThemeChoice::Dark => (Icon::new(IconName::Moon), "Theme: dark"),
-        };
-        // Its tooltip reads the current text as it's drawn, so it changes on
-        // click while still showing.
-        self.theme_tip.set(theme_tip);
-        let tip = self.theme_tip.clone();
-        let theme = bar_button("theme", theme_icon, cx)
-            .on_mouse_down(MouseButton::Left, cx.listener(|app, _, window, cx| app.cycle_theme(window, cx)))
-            .tooltip(move |window, cx| {
-                let tip = tip.clone();
-                Tooltip::element(move |_, _| tip.get()).build(window, cx)
-            })
-            .tooltip_show_delay(TOOLTIP_DELAY);
+        let settings = quick_tooltip(
+            "settings-tip",
+            "Settings",
+            bar_button("settings", Icon::empty().path("mulch/settings.svg"), cx)
+                .on_mouse_down(MouseButton::Left, cx.listener(|app, _, window, cx| app.open_settings(window, cx))),
+        );
         h_flex()
             .h(px(TOOLBAR_HEIGHT))
             .flex_shrink_0()
@@ -1161,7 +1153,7 @@ impl MulchApp {
             .px(px(GRID_MARGIN_X))
             .items_center()
             .justify_between()
-            .child(theme)
+            .child(settings)
             .child(add)
             .into_any_element()
     }
@@ -1194,12 +1186,24 @@ impl MulchApp {
         finish_theme(cx);
     }
 
-    /// The theme button: same as Windows, then light, then dark, then back.
-    fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.theme = self.settings.theme.next();
+    fn set_theme(&mut self, choice: ThemeChoice, cx: &mut Context<Self>) {
+        self.settings.theme = choice;
         self.settings.save();
-        self.apply_theme(window, cx);
-        cx.notify();
+        Theme::change(theme_mode(choice, cx.window_appearance()), None, cx);
+        finish_theme(cx);
+        cx.refresh_windows();
+    }
+
+    /// The settings dialog: a sidebar of pages, each with its settings.
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let app = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog.title("Settings").w(px(SETTINGS_WIDTH)).child(
+                div().h(px(SETTINGS_HEIGHT)).child(
+                    setting::Settings::new("settings").sidebar_width(px(170.)).pages(settings_pages(app.clone())),
+                ),
+            )
+        });
     }
 
     /// How many games are pinned, and of the rest, how many were played in
@@ -1976,6 +1980,82 @@ fn save_library(games: Vec<Game>) {
     });
 }
 
+/// The settings dialog's size.
+const SETTINGS_WIDTH: f32 = 640.;
+const SETTINGS_HEIGHT: f32 = 360.;
+
+/// The pages of the settings dialog. Each field reads and changes the app's
+/// settings through `app`.
+fn settings_pages(app: WeakEntity<MulchApp>) -> Vec<setting::SettingPage> {
+    use setting::{SettingField, SettingGroup, SettingItem, SettingPage};
+    fn read(app: &WeakEntity<MulchApp>, cx: &App, f: fn(&MulchApp) -> bool) -> bool {
+        app.upgrade().is_some_and(|e| f(e.read(cx)))
+    }
+    let (a, b, c, d, e) = (app.clone(), app.clone(), app.clone(), app.clone(), app.clone());
+    let start = SettingItem::new(
+        "Start with Windows",
+        SettingField::switch(
+            move |cx| read(&a, cx, |app| app.starts_with_windows),
+            move |on, cx| {
+                b.update(cx, |app, cx| {
+                    app.set_start_with_windows(on);
+                    cx.notify();
+                })
+                .ok();
+            },
+        ),
+    )
+    .description("Keeps pinned games up to date from the tray after you sign in");
+    let theme = SettingItem::new(
+        "Theme",
+        SettingField::dropdown(
+            vec![
+                ("system".into(), "Same as Windows".into()),
+                ("light".into(), "Light".into()),
+                ("dark".into(), "Dark".into()),
+            ],
+            move |cx| {
+                let choice = c.upgrade().map(|e| e.read(cx).settings.theme).unwrap_or_default();
+                match choice {
+                    ThemeChoice::System => "system",
+                    ThemeChoice::Light => "light",
+                    ThemeChoice::Dark => "dark",
+                }
+                .into()
+            },
+            move |value, cx| {
+                let choice = match value.as_ref() {
+                    "light" => ThemeChoice::Light,
+                    "dark" => ThemeChoice::Dark,
+                    _ => ThemeChoice::System,
+                };
+                d.update(cx, |app, cx| app.set_theme(choice, cx)).ok();
+            },
+        ),
+    );
+    let store = SettingItem::new(
+        "Update pinned Microsoft Store games",
+        SettingField::switch(
+            move |cx| read(&e, cx, |app| !app.settings.skip_store_updates),
+            move |on, cx| {
+                app.update(cx, |app, cx| {
+                    app.settings.skip_store_updates = !on;
+                    app.settings.save();
+                    app.check_updates(cx);
+                    cx.notify();
+                })
+                .ok();
+            },
+        ),
+    )
+    .description("Asks the Microsoft Store to update them as soon as an update comes out");
+    vec![
+        SettingPage::new("General").group(SettingGroup::new().item(start)),
+        SettingPage::new("Appearance").group(SettingGroup::new().item(theme)),
+        SettingPage::new("Updates").group(SettingGroup::new().item(store)),
+    ]
+}
+
 /// Asks the user to restart a launcher, so that MulchLauncher can turn on
 /// its auto update for a game just pinned.
 fn open_restart_prompt(
@@ -2029,7 +2109,7 @@ impl Render for MulchApp {
         let mut tiles: Vec<AnyElement> =
             self.games.iter().enumerate().map(|(ix, game)| self.tile(ix, game, &layout, window, cx)).collect();
         let mut sections = Vec::new();
-        for section in &layout.sections {
+        for (section_ix, section) in layout.sections.iter().enumerate() {
             let mut rows = Vec::new();
             for &size in &section.rows {
                 let rest = tiles.split_off(size.min(tiles.len()));
@@ -2048,10 +2128,17 @@ impl Render for MulchApp {
                     .when(layout.labelled, |this| {
                         this.child(
                             v_flex()
+                                .relative()
                                 .h(px(HEADING_HEIGHT - GRID_GAP
                                     + if section.group == 0 { PINNED_NOTE_HEIGHT } else { 0. }))
                                 .justify_end()
                                 .items_center()
+                                // A line between groups.
+                                .when(section_ix > 0, |this| {
+                                    this.child(
+                                        div().absolute().top_0().left_0().right_0().h(px(1.)).bg(cx.theme().border),
+                                    )
+                                })
                                 .child(div().text_xl().font_bold().child(GROUP_NAMES[section.group]))
                                 // Under the "Pinned" heading.
                                 .when(section.group == 0, |this| {

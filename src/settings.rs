@@ -14,17 +14,6 @@ pub enum ThemeChoice {
     Dark,
 }
 
-impl ThemeChoice {
-    /// The next choice when the theme button is clicked.
-    pub fn next(self) -> Self {
-        match self {
-            Self::System => Self::Light,
-            Self::Light => Self::Dark,
-            Self::Dark => Self::System,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {

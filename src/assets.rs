@@ -10,9 +10,9 @@ pub struct Assets;
 
 const OWN: &[(&str, &[u8])] = &[
     ("mulch/play-filled.svg", include_bytes!("../assets/icons/play-filled.svg")),
-    ("mulch/monitor.svg", include_bytes!("../assets/icons/monitor.svg")),
     ("mulch/folder-open.svg", include_bytes!("../assets/icons/folder-open.svg")),
     ("mulch/pin.svg", include_bytes!("../assets/icons/pin.svg")),
+    ("mulch/settings.svg", include_bytes!("../assets/icons/settings.svg")),
     ("mulch/pin-filled.svg", include_bytes!("../assets/icons/pin-filled.svg")),
 ];
 
