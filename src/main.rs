@@ -9,6 +9,7 @@ use mulch_launcher::{install, scan};
 
 fn main() {
     mulch_launcher::trace::start();
+    log_panics();
     let has = |flag: &str| std::env::args().any(|a| a == flag);
     if has("--scan") {
         print_scan();
@@ -56,6 +57,34 @@ fn main() {
     }
     mulch_launcher::trace::mark("main done");
     ui::run(background::started_by_windows());
+}
+
+/// Writes each panic (its message, place and thread) to `crash.log` in the
+/// data folder, then does what Rust does by default. A panic in a window
+/// callback stops the app without a message, so this log tells us why.
+fn log_panics() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(path) = mulch_core::paths::data_dir().map(|d| d.join("crash.log")) {
+            use std::io::Write;
+            // Keep the log small: start again when it gets big.
+            let big = std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024);
+            let file = std::fs::OpenOptions::new().create(true).append(!big).write(true).truncate(big).open(&path);
+            if let Ok(mut file) = file {
+                let when = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or_default();
+                let thread = std::thread::current().name().unwrap_or("unnamed").to_owned();
+                let _ = writeln!(
+                    file,
+                    "[{when}] v{} thread '{thread}': {info}",
+                    env!("CARGO_PKG_VERSION")
+                );
+            }
+        }
+        default(info);
+    }));
 }
 
 /// `MulchLauncher --scan`: prints everything found and how long it took.
