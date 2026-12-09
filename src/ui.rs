@@ -2717,10 +2717,22 @@ fn open_restart_prompt(
     });
 }
 
+/// Starts `action` off the UI thread. A link handler (Steam, for one) can pump
+/// window messages while it works; on the UI thread that runs our own
+/// callbacks again while the app is borrowed, and the app stops.
 fn run_action(action: &Action, name: &str, window: &mut Window, cx: &mut App) {
-    if let Err(err) = launch::run(action) {
-        window.push_notification(Notification::error(format!("Couldn't start {name}: {err}")), cx);
-    }
+    let (action, name) = (action.clone(), name.to_owned());
+    let started = cx.background_spawn(async move { launch::run(&action) });
+    window
+        .spawn(cx, async move |cx| {
+            if let Err(err) = started.await {
+                cx.update(|window, cx| {
+                    window.push_notification(Notification::error(format!("Couldn't start {name}: {err}")), cx);
+                })
+                .ok();
+            }
+        })
+        .detach();
 }
 
 impl Render for MulchApp {

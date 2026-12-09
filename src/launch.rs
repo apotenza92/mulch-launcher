@@ -91,13 +91,21 @@ fn xbox_app_link(product_id: &str) -> String {
 }
 
 /// Opens a link with the app registered for it, as if it were clicked.
+/// ShellExecute needs COM on its thread, so it gets a thread of its own.
 fn open_link(link: &str) -> io::Result<()> {
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    use windows::core::{HSTRING, w};
-    let result = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(link), None, None, SW_SHOWNORMAL) };
-    // Values above 32 mean it worked.
-    if result.0 as isize > 32 { Ok(()) } else { Err(io::Error::other(format!("couldn't open {link}"))) }
+    let link = link.to_owned();
+    std::thread::spawn(move || {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::{HSTRING, w};
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        let result = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(&link), None, None, SW_SHOWNORMAL) };
+        // Values above 32 mean it worked.
+        if result.0 as isize > 32 { Ok(()) } else { Err(io::Error::other(format!("couldn't open {link}"))) }
+    })
+    .join()
+    .unwrap_or_else(|_| Err(io::Error::other("the link handler stopped")))
 }
 
 #[cfg(test)]
