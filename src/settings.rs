@@ -29,6 +29,21 @@ pub struct Settings {
     /// keeps the PC awake (the display can still turn off), so pinned games
     /// keep updating.
     pub allow_sleep: bool,
+    /// Where the user last put the window. Kept in the data folder, so it
+    /// stays the same when the app updates.
+    pub window: Option<WindowPlace>,
+}
+
+/// The window's place and size in logical pixels (when not maximised), and
+/// whether it is maximised.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowPlace {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub maximized: bool,
 }
 
 fn path() -> Option<PathBuf> {

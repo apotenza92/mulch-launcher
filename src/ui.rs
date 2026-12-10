@@ -19,7 +19,7 @@ use mulch_launcher::layout::{
     COVER_ASPECT, GRID_GAP, GridLayout, HEADING_HEIGHT, LABEL_HEIGHT, TILE_WIDTH, grid_width, layout as grid_layout,
 };
 use mulch_launcher::scan::{self, Action, Art, Game, Launcher, Platform, ScanResult};
-use mulch_launcher::settings::{Settings, ThemeChoice};
+use mulch_launcher::settings::{Settings, ThemeChoice, WindowPlace};
 use mulch_launcher::sizes::{self, Sizes};
 use mulch_launcher::updates::{self, Status, Updater};
 use mulch_manual as manual;
@@ -44,7 +44,8 @@ pub fn run(hidden: bool) {
         mulch_launcher::trace::mark("app running");
         gpui_kit::init(cx);
         mulch_launcher::trace::mark("kit init");
-        Theme::change(theme_mode(Settings::load().theme, cx.window_appearance()), None, cx);
+        let settings = Settings::load();
+        Theme::change(theme_mode(settings.theme, cx.window_appearance()), None, cx);
         finish_theme(cx);
 
         let options = WindowOptions {
@@ -53,9 +54,9 @@ pub fn run(hidden: bool) {
             titlebar: Some(TitlebarOptions { title: Some(APP_NAME.into()), ..TitleBar::title_bar_options() }),
             app_owns_titlebar_drag: true,
             window_background: WindowBackgroundAppearance::Opaque,
-            window_bounds: Some(WindowBounds::Windowed(default_window_bounds(cx))),
+            window_bounds: Some(initial_window_bounds(settings.window, cx)),
             // The width also grows to fit the bottom bar (see `update_min_width`).
-            window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(360.))),
+            window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
             app_id: Some(APP_NAME.into()),
             show: !hidden,
             focus: !hidden,
@@ -158,6 +159,10 @@ struct MulchApp {
     /// at the next frame.
     restart_prompt: Option<(String, &'static str, Platform)>,
     _subscriptions: Vec<Subscription>,
+    /// Where the window opened. It is saved only after the user changes it.
+    opened_place: Option<WindowPlace>,
+    /// Saves the window's place a short time after the last move or resize.
+    window_save: Option<Task<()>>,
 }
 
 /// How often to re-check the installed games while the window is active.
@@ -229,7 +234,11 @@ impl MulchApp {
             measuring: false,
             // Coming back to the window (e.g. after playing): re-sort so the
             // game just played is first.
+            opened_place: None,
+            window_save: None,
             _subscriptions: vec![
+                // Remember where the user puts the window and how big it is.
+                cx.observe_window_bounds(window, |app, window, cx| app.remember_window_place(window, cx)),
                 // Follow Windows switching between light and dark.
                 cx.observe_window_appearance(window, |app, window, cx| {
                     app.apply_theme(window, cx);
@@ -244,6 +253,7 @@ impl MulchApp {
                 }),
             ],
         };
+        app.opened_place = window_place(window);
         app.apply_theme(window, cx);
         background::set_keep_awake(!app.settings.allow_sleep);
         // Closing the window keeps the app in the tray, so pinned games keep
@@ -1418,6 +1428,24 @@ impl MulchApp {
         groups
     }
 
+    /// Saves the window's place and size in the settings, half a second after
+    /// the last change, so a drag writes the file once.
+    fn remember_window_place(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(place) = window_place(window) else { return };
+        if self.settings.window == Some(place) {
+            return;
+        }
+        // Gpui reports the place it opened the window at: that is not a change.
+        if self.settings.window.is_none() && self.opened_place.is_some_and(|opened| same_place(opened, place)) {
+            return;
+        }
+        self.settings.window = Some(place);
+        self.window_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+            let _ = this.update(cx, |app, _| app.settings.save());
+        }));
+    }
+
     /// Window sizing: a minimum width, and widths that snap to whole columns.
     fn update_min_width(&mut self, window: &Window, cx: &mut Context<Self>) {
         let scale = window.scale_factor();
@@ -2101,6 +2129,8 @@ const GRID_PADDING: f32 = 20.;
 const GRID_MARGIN_X: f32 = 24.;
 /// The window is never narrower than this.
 const MIN_WINDOW_WIDTH: f32 = 480.;
+/// Shortest the window can be.
+const MIN_WINDOW_HEIGHT: f32 = 360.;
 /// Minimise, maximise and close, on the right of the title bar, less its left padding.
 const WINDOW_CONTROLS_WIDTH: f32 = 3. * 34. - 12.;
 
@@ -2126,22 +2156,63 @@ fn theme_mode(choice: ThemeChoice, windows: WindowAppearance) -> ThemeMode {
     }
 }
 
-/// Where the window opens: a tall window, 6 games across and the full
-/// height of the screen's work area (without the taskbar), less a margin at
-/// the top and the bottom, centred across. Smaller if the screen is.
+/// Where the window opens: where the user last put it, if that place is
+/// still on a display. Else the default place.
+fn initial_window_bounds(saved: Option<WindowPlace>, cx: &App) -> WindowBounds {
+    if let Some(place) = saved.filter(|p| p.width > 0. && p.height > 0.) {
+        let bounds = Bounds::new(point(px(place.x), px(place.y)), size(px(place.width), px(place.height)));
+        // The top of the window (its title bar) must be on a display, so the
+        // user can drag it.
+        let grip = point(px(place.x + place.width / 2.), px(place.y + 16.));
+        if cx.displays().iter().any(|d| d.bounds().contains(&grip)) {
+            return if place.maximized { WindowBounds::Maximized(bounds) } else { WindowBounds::Windowed(bounds) };
+        }
+    }
+    WindowBounds::Windowed(default_window_bounds(cx))
+}
+
+/// The default place: wide enough for 4 games across, three quarters of the
+/// height of the main display's work area (without the taskbar), centred.
+/// Smaller if the work area is.
 fn default_window_bounds(cx: &App) -> Bounds<Pixels> {
-    const COLUMNS: usize = 6;
-    /// Space above and below the window.
-    const SCREEN_MARGIN: f32 = 16.;
+    const COLUMNS: usize = 4;
+    /// Share of the work area's height that the window takes.
+    const HEIGHT_SHARE: f32 = 0.75;
     let width = GRID_MARGIN_X * 2. + grid_width(COLUMNS, TILE_WIDTH);
     let Some(work) = cx.primary_display().map(|d| d.visible_bounds()) else {
         return Bounds::centered(None, size(px(width), px(900.)), cx);
     };
     let (work_x, work_y) = (f32::from(work.origin.x), f32::from(work.origin.y));
     let (work_width, work_height) = (f32::from(work.size.width), f32::from(work.size.height));
-    let width = width.min(work_width - SCREEN_MARGIN * 2.);
-    let height = work_height - SCREEN_MARGIN * 2.;
-    Bounds::new(point(px(work_x + (work_width - width) / 2.), px(work_y + SCREEN_MARGIN)), size(px(width), px(height)))
+    let width = width.min(work_width).max(MIN_WINDOW_WIDTH);
+    let height = (work_height * HEIGHT_SHARE).max(MIN_WINDOW_HEIGHT).min(work_height);
+    Bounds::new(
+        point(px(work_x + (work_width - width) / 2.), px(work_y + (work_height - height) / 2.)),
+        size(px(width), px(height)),
+    )
+}
+
+/// The window's place and size now (its normal size when maximised). None
+/// when it is full screen.
+fn window_place(window: &Window) -> Option<WindowPlace> {
+    let (bounds, maximized) = match window.window_bounds() {
+        WindowBounds::Windowed(bounds) => (bounds, false),
+        WindowBounds::Maximized(bounds) => (bounds, true),
+        WindowBounds::Fullscreen(_) => return None,
+    };
+    Some(WindowPlace {
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        width: f32::from(bounds.size.width),
+        height: f32::from(bounds.size.height),
+        maximized,
+    })
+}
+
+/// Two places within a pixel or two of each other (rounding to device pixels).
+fn same_place(a: WindowPlace, b: WindowPlace) -> bool {
+    let near = |x: f32, y: f32| (x - y).abs() <= 2.;
+    a.maximized == b.maximized && near(a.x, b.x) && near(a.y, b.y) && near(a.width, b.width) && near(a.height, b.height)
 }
 
 /// Cover art fills as much of the tile as it can without cropping. Icons (already trimmed of transparent padding)
