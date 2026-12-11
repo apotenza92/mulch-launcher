@@ -90,10 +90,53 @@ pub fn scan_all(only: &[String]) -> ScanResult {
         games.extend(found);
         timings.push((id, took));
     }
+    fill_links(&mut games, &launchers, cx.uninstall_entries());
     let mut games = merge_copies(games);
     games.sort_by_key(|g| g.name.to_lowercase());
     launchers.sort_by_key(|l| l.name.to_lowercase());
     ScanResult { games, launchers, social, timings, total: start.elapsed() }
+}
+
+/// Gives every game a way to its launcher and an uninstaller, where its
+/// library did not:
+/// - Show in launcher: the launcher itself.
+/// - Uninstall: the launcher's uninstall link (Steam, Ubisoft), else the
+///   game's "Installed apps" entry, else the launcher's game page or library
+///   (Epic and Xbox have no uninstall link: the user uninstalls from there).
+pub fn fill_links(games: &mut [Game], launchers: &[Launcher], entries: &[mulch_core::registry::UninstallEntry]) {
+    for game in games {
+        if game.show_in_launcher.is_none() && game.platform != Platform::Manual {
+            game.show_in_launcher =
+                launchers.iter().find(|l| l.platform == Some(game.platform)).map(|l| l.open.clone());
+        }
+        if game.uninstall.is_none() {
+            game.uninstall = uninstall_link(game).or_else(|| installed_apps_entry(game, entries)).or_else(|| {
+                matches!(game.platform, Platform::Epic | Platform::Xbox)
+                    .then(|| game.show_in_launcher.clone())
+                    .flatten()
+            });
+        }
+    }
+}
+
+/// The launcher's own uninstall link, which asks the user first.
+fn uninstall_link(game: &Game) -> Option<Action> {
+    let (prefix, id) = game.id.split_once(':')?;
+    match (game.platform, prefix) {
+        (Platform::Steam, "steam") => Some(Action::Uri(format!("steam://uninstall/{id}"))),
+        (Platform::Ubisoft, "ubisoft") => Some(Action::Uri(format!("uplay://uninstall/{id}"))),
+        _ => None,
+    }
+}
+
+/// The uninstall command of the "Installed apps" entry for the game's folder.
+fn installed_apps_entry(game: &Game, entries: &[mulch_core::registry::UninstallEntry]) -> Option<Action> {
+    let dir = game.install_dir.as_ref()?;
+    let same = |path: &std::path::Path| path.as_os_str().eq_ignore_ascii_case(dir.as_os_str());
+    entries
+        .iter()
+        .find(|e| !e.uninstall_string.trim().is_empty() && same(&mulch_core::registry::clean_path(&e.install_location)))
+        .map(|e| Action::ShellCommand(e.uninstall_string.trim().to_string()))
 }
 
 /// One tile per game, even when two launchers both installed it: a Steam or

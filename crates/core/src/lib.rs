@@ -62,6 +62,10 @@ pub enum Action {
     /// An Xbox / Microsoft Store game's page in the Xbox app, by its package
     /// family name (looked up in Microsoft's catalogue when opened).
     XboxAppPage(String),
+    /// A command line from the registry (an uninstall command), started
+    /// through the shell, so a program that needs administrator rights can
+    /// ask for them.
+    ShellCommand(String),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -88,6 +92,10 @@ pub struct Game {
     /// Ubisoft game, say): each launcher and its Show in launcher link.
     #[serde(default)]
     pub other_copies: Vec<(Platform, Option<Action>)>,
+    /// Starts the game's own uninstaller, through its launcher where it has
+    /// one. For a launcher with no uninstall link, opens its library.
+    #[serde(default)]
+    pub uninstall: Option<Action>,
 }
 
 impl Game {
@@ -105,6 +113,7 @@ impl Game {
             icon_source: None,
             last_played: None,
             other_copies: Vec::new(),
+            uninstall: None,
         }
     }
 }

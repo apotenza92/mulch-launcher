@@ -3,6 +3,7 @@
 //! and chat apps, and Add a game.
 
 use gpui_kit::base::{Presence, Spring, Stagger, StaggerOrigin, Transition, spring};
+use gpui_kit::component::button::{Button, ButtonVariant};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::spinner::Spinner;
@@ -34,6 +35,8 @@ use std::sync::{Arc, Mutex};
 use crate::background::{self, Tray, TrayCommand};
 
 const APP_NAME: &str = "MulchLauncher";
+/// MulchLauncher's page in the Microsoft Store app.
+const STORE_PAGE: &str = "ms-windows-store://pdp/?ProductId=9N541CCDWDQH";
 
 /// `hidden`: Windows started it, so it starts in the tray.
 pub fn run(hidden: bool) {
@@ -153,6 +156,13 @@ struct MulchApp {
     pressed_button: Option<String>,
     /// The Pinned bar's sideways scroll.
     pinned_scroll: ScrollHandle,
+    /// The collapsed Pinned bar's row, and the library's scroll.
+    pinned_strip_scroll: ScrollHandle,
+    library_scroll: ScrollHandle,
+    /// The library is scrolled down: the Pinned bar shows as a small strip.
+    pins_collapsed: bool,
+    /// The game whose poster is hovered in the strip (it shows larger).
+    strip_hovered: Option<String>,
     /// A game just pinned, to scroll into view in the bar.
     scroll_to_pinned: Option<String>,
     /// Ask the user to restart a launcher (game name, launcher name, platform)
@@ -210,6 +220,10 @@ impl MulchApp {
             hovered_button: None,
             pressed_button: None,
             pinned_scroll: ScrollHandle::new(),
+            pinned_strip_scroll: ScrollHandle::new(),
+            library_scroll: ScrollHandle::new(),
+            pins_collapsed: false,
+            strip_hovered: None,
             scroll_to_pinned: None,
             restart_prompt: None,
             hwnd: native_window(window),
@@ -377,8 +391,9 @@ impl MulchApp {
         let (border, muted) = (theme.border, theme.muted_foreground);
         let heading = v_flex()
             .h(px(HEADING_HEIGHT + PINNED_NOTE_HEIGHT))
+            .px(px(GRID_MARGIN_X))
             .justify_center()
-            .items_center()
+            .items_start()
             .child(div().text_xl().font_bold().child(GROUP_NAMES[0]))
             .child(div().h(px(PINNED_NOTE_HEIGHT)).text_sm().whitespace_nowrap().text_color(muted).child(PINNED_NOTE));
         let body = if tiles.is_empty() {
@@ -410,15 +425,16 @@ impl MulchApp {
                 .gap(px(GRID_GAP))
                 .overflow_x_scroll()
                 .track_scroll(&self.pinned_scroll)
-                // A plain mouse wheel scrolls the row sideways.
+                // A sideways scroll scrolls the row; an up or down scroll
+                // goes on to the bar, which scrolls the library.
                 .on_scroll_wheel(cx.listener(|app, event: &ScrollWheelEvent, window, cx| {
                     let delta = event.delta.pixel_delta(window.line_height());
                     let max = f32::from(app.pinned_scroll.max_offset().x);
-                    if max <= 0. {
+                    if max <= 0. || f32::from(delta.x).abs() <= f32::from(delta.y).abs() {
                         return;
                     }
                     let offset = app.pinned_scroll.offset();
-                    let x = (f32::from(offset.x) + f32::from(delta.x) + f32::from(delta.y)).clamp(-max, 0.);
+                    let x = (f32::from(offset.x) + f32::from(delta.x)).clamp(-max, 0.);
                     app.pinned_scroll.set_offset(point(px(x), offset.y));
                     cx.stop_propagation();
                     cx.notify();
@@ -427,7 +443,17 @@ impl MulchApp {
                 .into_any_element()
         };
         v_flex()
+            .id("pinned-bar")
             .flex_shrink_0()
+            // The mouse wheel scrolls the library from here too.
+            .on_scroll_wheel(cx.listener(|app, event: &ScrollWheelEvent, window, cx| {
+                let delta = event.delta.pixel_delta(window.line_height());
+                let max = f32::from(app.library_scroll.max_offset().y);
+                let offset = app.library_scroll.offset();
+                let y = (f32::from(offset.y) + f32::from(delta.y)).clamp(-max, 0.);
+                app.library_scroll.set_offset(point(offset.x, px(y)));
+                cx.notify();
+            }))
             .pt(px(GRID_PADDING))
             .pb(px(GRID_GAP))
             .gap(px(GRID_GAP))
@@ -440,7 +466,190 @@ impl MulchApp {
                 app.pin_dropped(&dragged.id, from, cx)
             }))
             .child(heading)
-            .child(h_flex().px(px(GRID_MARGIN_X)).justify_center().child(body))
+            .child(h_flex().px(px(GRID_MARGIN_X)).justify_start().child(body))
+            .into_any_element()
+    }
+
+    /// The Pinned bar collapsed, while the library is scrolled down: one
+    /// small row of the pinned games' posters, which scrolls sideways (the
+    /// mouse wheel scrolls it too). Click a poster to play it. A game dropped
+    /// on it is pinned.
+    fn pinned_strip(
+        &self,
+        pinned_count: usize,
+        tile_width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (border, muted) = (theme.border, theme.muted_foreground);
+        let pinned = &self.games[..pinned_count.min(self.games.len())];
+        let height = PINNED_STRIP_POSTER * COVER_ASPECT;
+        let window_width = f32::from(window.viewport_size().width);
+        let scroll_x = f32::from(self.pinned_strip_scroll.offset().x);
+        let posters: Vec<AnyElement> = pinned
+            .iter()
+            .enumerate()
+            .map(|(ix, game)| {
+                let id = game.id.clone();
+                let hovered = self.strip_hovered.as_deref() == Some(game.id.as_str());
+                // Hovered, the poster grows to a full-size poster with all its
+                // buttons, as in the library: down from its top edge and out
+                // to both sides, but kept inside the grid's margins. It still covers
+                // the small poster, so the pointer is on it without moving.
+                let width = spring(
+                    ElementId::Name(format!("strip-grow-{}", game.id).into()),
+                    if hovered { tile_width } else { PINNED_STRIP_POSTER },
+                    lift_spring(cx),
+                    window,
+                    cx,
+                );
+                let card = (width > PINNED_STRIP_POSTER + 0.5).then(|| {
+                    let grown = ((width - PINNED_STRIP_POSTER) / (tile_width - PINNED_STRIP_POSTER)).clamp(0., 1.);
+                    let to_play = game.clone();
+                    let leave = id.clone();
+                    let height = width * COVER_ASPECT;
+                    let actions = self.poster_actions(game, (width, height), window, cx).opacity(grown);
+                    let card = div()
+                        .id(ElementId::Name(format!("strip-card-{}", game.id).into()))
+                        .absolute()
+                        .top_0()
+                        .left(px({
+                            let slot = GRID_MARGIN_X + ix as f32 * (PINNED_STRIP_POSTER + PINNED_STRIP_GAP) + scroll_x;
+                            let left = (slot - (width - PINNED_STRIP_POSTER) / 2.)
+                                .min(window_width - GRID_MARGIN_X - width)
+                                .max(GRID_MARGIN_X);
+                            left - slot
+                        }))
+                        .w(px(width))
+                        .h(px(height))
+                        .rounded(px(STRIP_RADIUS + (TILE_RADIUS - STRIP_RADIUS) * grown))
+                        .overflow_hidden()
+                        .bg(cx.theme().muted)
+                        .shadow(poster_shadow(grown))
+                        .child(artwork(game, width, &self.backdrops))
+                        .child(actions)
+                        .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
+                            if !*hovered && app.strip_hovered.as_deref() == Some(leave.as_str()) {
+                                app.strip_hovered = None;
+                                app.confirm_remove = None;
+                                app.pressed_button = None;
+                                cx.notify();
+                            }
+                        }))
+                        // As a poster in the library: a double-click plays.
+                        .on_click(cx.listener(move |app, event: &ClickEvent, window, cx| {
+                            if app.action_pressed.take().is_some_and(|at| at.elapsed() < BUTTON_PRESS_WINDOW) {
+                                return;
+                            }
+                            if event.click_count() >= 2 {
+                                app.play(&to_play, window, cx);
+                            }
+                        }));
+                    // Above the bar.
+                    deferred(card).with_priority(2)
+                });
+                div()
+                    .id(ElementId::Name(format!("strip-{}", game.id).into()))
+                    .relative()
+                    .flex_none()
+                    .w(px(PINNED_STRIP_POSTER))
+                    .h(px(height))
+                    .child(
+                        div()
+                            .size_full()
+                            .rounded(px(STRIP_RADIUS))
+                            .overflow_hidden()
+                            .bg(cx.theme().muted)
+                            .child(artwork(game, PINNED_STRIP_POSTER, &self.backdrops)),
+                    )
+                    // The card takes over the hover once it shows, and ends it.
+                    .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
+                        if *hovered {
+                            app.strip_hovered = Some(id.clone());
+                            cx.notify();
+                        }
+                    }))
+                    .children(card)
+                    .into_any_element()
+            })
+            .collect();
+        let body = if pinned.is_empty() {
+            div().text_sm().text_color(muted).truncate().child(PIN_HINT).into_any_element()
+        } else {
+            div()
+                .id("pinned-strip")
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(PINNED_STRIP_GAP))
+                .overflow_x_scroll()
+                .track_scroll(&self.pinned_strip_scroll)
+                // A plain mouse wheel scrolls the row sideways.
+                .on_scroll_wheel(cx.listener(|app, event: &ScrollWheelEvent, window, cx| {
+                    let delta = event.delta.pixel_delta(window.line_height());
+                    let max = f32::from(app.pinned_strip_scroll.max_offset().x);
+                    if max <= 0. {
+                        return;
+                    }
+                    let offset = app.pinned_strip_scroll.offset();
+                    let x = (f32::from(offset.x) + f32::from(delta.x) + f32::from(delta.y)).clamp(-max, 0.);
+                    app.pinned_strip_scroll.set_offset(point(px(x), offset.y));
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .children(posters)
+                .into_any_element()
+        };
+        // While a poster is hovered, the bar grows down with it (over the
+        // library) to hold the larger card.
+        let extend = spring(
+            "pinned-strip-extend",
+            if self.strip_hovered.is_some() { 1. } else { 0. },
+            lift_spring(cx),
+            window,
+            cx,
+        )
+        .max(0.);
+        // The strip is one panel over the library, which grows down as a
+        // whole. In the layout, it takes only the
+        // strip's height, so the library does not move.
+        let background = cx.theme().background;
+        // A soft shadow under it, so it sits above the library; deeper
+        // while it is grown.
+        let depth = 1. + extend.max(0.);
+        let shadow = Some(BoxShadow {
+            color: gpui_kit::black().opacity(0.1 * depth),
+            offset: point(px(0.), px(4. * depth)),
+            blur_radius: px(8. * depth),
+            spread_radius: px(-4.),
+            inset: false,
+        });
+        let panel = h_flex()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(PINNED_STRIP_HEIGHT + (tile_width - PINNED_STRIP_POSTER) * COVER_ASPECT * extend))
+            .px(px(GRID_MARGIN_X))
+            .pt(px((PINNED_STRIP_HEIGHT - PINNED_STRIP_POSTER * COVER_ASPECT) / 2.))
+            .items_start()
+            .bg(background)
+            .border_b_1()
+            .border_color(border)
+            .shadow(shadow.into_iter().collect())
+            .drag_over::<DraggedGame>(|style, _, _, cx| style.bg(with_alpha(cx.theme().foreground, 0.06)))
+            .on_drop(cx.listener(|app, dragged: &DraggedGame, window, cx| {
+                let from = window.mouse_position() - dragged.cursor_offset.get() - point(px(0.), px(HOVER_LIFT));
+                app.pin_dropped(&dragged.id, from, cx)
+            }))
+            .child(body);
+        div()
+            .relative()
+            .flex_shrink_0()
+            .h(px(PINNED_STRIP_HEIGHT))
+            .child(deferred(panel).with_priority(1))
             .into_any_element()
     }
 
@@ -891,20 +1100,22 @@ impl MulchApp {
             .collect();
         let button_size = if copies.len() > 1 { GLASS_SMALL_BUTTON } else { GLASS_BUTTON };
         for (ix, (platform, show)) in copies.into_iter().enumerate() {
-            let launcher = match platform {
-                Platform::Xbox => "the Xbox app",
-                Platform::Gog => "GOG Galaxy",
-                other => other.label(),
+            // EA, Epic and Rockstar have no link to one game's page: their
+            // button only opens the launcher (or its library).
+            let show_tip = match platform {
+                Platform::Ea | Platform::Epic | Platform::Rockstar => format!("Open {}", platform.label()),
+                _ => format!("Show in {}", launcher_name(platform)),
             };
             let name = game.name.clone();
             // The launcher's own logo, as a glyph in the button's ink.
             let glyph =
                 self.glyphs.get(&platform).map(|(on_dark, on_light)| if dark { on_dark } else { on_light }.clone());
             let content = match glyph {
-                Some(glyph) => {
-                    img(glyph).size(px(button_size * GLYPH_FILL)).object_fit(ObjectFit::Contain).into_any_element()
-                }
-                None => Icon::new(IconName::ExternalLink).size(px(button_size * ICON_FILL)).into_any_element(),
+                Some(glyph) => img(glyph)
+                    .size(px(fitted(button_size, GLYPH_FILL)))
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element(),
+                None => Icon::new(IconName::ExternalLink).size(px(fitted(button_size, ICON_FILL))).into_any_element(),
             };
             let button = self
                 .glass(&game.id, ("show-launcher", ix), content, button_size, false, dark, window, cx)
@@ -915,8 +1126,7 @@ impl MulchApp {
                         run_action(&show, &name, window, cx);
                     }),
                 );
-            actions
-                .push(glass_slot(button_size, with_tooltip(button, format!("Show in {launcher}"))).into_any_element());
+            actions.push(glass_slot(button_size, with_tooltip(button, show_tip)).into_any_element());
         }
         if actions.is_empty()
             && let (Platform::Manual, Action::Exe { path, .. }) = (game.platform, &game.launch)
@@ -929,7 +1139,10 @@ impl MulchApp {
                 .glass(
                     &game.id,
                     "open-folder",
-                    Icon::empty().path("mulch/folder-open.svg").size(px(button_size * ICON_FILL)).into_any_element(),
+                    Icon::empty()
+                        .path("mulch/folder-open.svg")
+                        .size(px(fitted(button_size, ICON_FILL)))
+                        .into_any_element(),
                     button_size,
                     false,
                     dark,
@@ -978,23 +1191,29 @@ impl MulchApp {
             let tip = if confirming {
                 "Click again to remove from MulchLauncher"
             } else {
-                "Remove from MulchLauncher (doesn't uninstall the game)"
+                "Remove from MulchLauncher\nThe game stays installed"
             };
             actions.push(glass_slot(button_size, with_tooltip(button, tip)).into_any_element());
         }
 
-        // Play, big, in the middle of the space above the buttons' row,
-        // which sits above the size pill at the bottom.
+        // Below the top row (uninstall, size and pin): Play, big, then the
+        // launcher buttons' row, with the same space above, between and
+        // below them.
         let (width, height) = size;
         let half = GLASS_PLAY_BUTTON / 2.;
-        let row_bottom = SIZE_PILL_INSET + SIZE_PILL_HEIGHT + SIZE_PILL_GAP;
-        let (x, y) = (width / 2., (height - row_bottom - GLASS_BUTTON) / 2.);
+        let top_row_end = PIN_INSET + PIN_BUTTON;
+        let space = ((height - PIN_INSET - top_row_end - GLASS_PLAY_BUTTON - GLASS_BUTTON) / 3.).max(0.);
+        let row_bottom = PIN_INSET + space;
+        let (x, y) = (width / 2., top_row_end + space + half);
         let g = game.clone();
         let play = self
             .glass(
                 &game.id,
                 "play",
-                Icon::empty().path("mulch/play-filled.svg").size(px(GLASS_PLAY_BUTTON * ICON_FILL)).into_any_element(),
+                Icon::empty()
+                    .path("mulch/play-filled.svg")
+                    .size(px(fitted(GLASS_PLAY_BUTTON, ICON_FILL)))
+                    .into_any_element(),
                 GLASS_PLAY_BUTTON,
                 false,
                 dark,
@@ -1020,7 +1239,7 @@ impl MulchApp {
             .glass(
                 &game.id,
                 "pin",
-                Icon::empty().path(pin_icon).size(px(PIN_BUTTON * ICON_FILL)).into_any_element(),
+                Icon::empty().path(pin_icon).size(px(fitted(PIN_BUTTON, ICON_FILL))).into_any_element(),
                 PIN_BUTTON,
                 false,
                 dark,
@@ -1035,21 +1254,56 @@ impl MulchApp {
                 }),
             );
         let pin_tip = match (pinned, self.update_status.get(&game.id)) {
-            (true, Some(status)) => {
-                format!("Unpin (changed launcher settings go back when the launcher next closes). {}", status.label())
-            }
+            (true, Some(status)) => format!("Unpin\n{}", status_lines(status)),
             (true, None) => "Unpin".to_string(),
-            (false, _) => "Pin: show it first and keep it up to date while MulchLauncher runs".to_string(),
+            (false, _) => "Pin".to_string(),
         };
         let pin = glass_slot(PIN_BUTTON, with_tooltip(pin, pin_tip)).absolute().top(px(PIN_INSET)).right(px(PIN_INSET));
 
-        // How much disk the game takes, once it's been measured.
+        // Uninstall, small, in the top left corner (below the update badge
+        // when it shows there).
+        let trash = game.uninstall.clone().map(|uninstall| {
+            let in_launcher = matches!(game.platform, Platform::Epic | Platform::Xbox);
+            let name = game.name.clone();
+            let button = self
+                .glass(
+                    &game.id,
+                    "uninstall",
+                    Icon::empty().path("mulch/trash.svg").size(px(fitted(PIN_BUTTON, ICON_FILL))).into_any_element(),
+                    PIN_BUTTON,
+                    false,
+                    dark,
+                    window,
+                    cx,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |app, _, window, cx| {
+                        app.action_pressed = Some(std::time::Instant::now());
+                        if in_launcher {
+                            run_action(&uninstall, &name, window, cx);
+                        } else {
+                            open_uninstall_prompt(uninstall.clone(), name.clone(), window, cx);
+                        }
+                    }),
+                );
+            let tip = if in_launcher {
+                format!("Uninstall in {}", launcher_name(game.platform))
+            } else {
+                "Uninstall".to_string()
+            };
+            let busy = self.update_status.get(&game.id).is_some_and(|s| s.is_busy()) && pinned;
+            let top = if busy { PIN_INSET + CORNER_BADGE + PIN_INSET / 2. } else { PIN_INSET };
+            glass_slot(PIN_BUTTON, with_tooltip(button, tip)).absolute().top(px(top)).left(px(PIN_INSET))
+        });
+
+        // How much disk the game takes, once it's been measured: top centre.
         let size_pill = self.sizes.get(&game.id).map(|bytes| {
             h_flex()
                 .absolute()
                 .left_0()
                 .right_0()
-                .bottom(px(SIZE_PILL_INSET))
+                .top(px(PIN_INSET))
                 .justify_center()
                 .child(size_pill(sizes::format(bytes), dark))
         });
@@ -1060,6 +1314,7 @@ impl MulchApp {
             .size_full()
             .child(play)
             .child(pin)
+            .children(trash)
             .child(
                 h_flex()
                     .absolute()
@@ -1399,10 +1654,15 @@ impl MulchApp {
     /// The settings dialog: a sidebar of pages, each with its settings.
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let app = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, _, cx| {
+            // The sidebar has the dialog's colour, not the darker sidebar colour.
+            let sidebar = StyleRefinement::default().bg(cx.theme().tokens.background);
             dialog.title("Settings").w(px(SETTINGS_WIDTH)).child(
                 div().h(px(SETTINGS_HEIGHT)).child(
-                    setting::Settings::new("settings").sidebar_width(px(170.)).pages(settings_pages(app.clone())),
+                    setting::Settings::new("settings")
+                        .sidebar_width(px(170.))
+                        .sidebar_style(&sidebar)
+                        .pages(settings_pages(app.clone())),
                 ),
             )
         });
@@ -1732,27 +1992,22 @@ impl MulchApp {
                 let dark = cx.theme().mode.is_dark();
                 tile.child(div().absolute().top(px(PIN_INSET - lift)).right(px(PIN_INSET)).child(pin_badge(dark)))
             })
-            // The buttons sit above the poster, not clipped to its edges.
-            .children(actions.map(|actions| {
-                deferred(div().absolute().top(px(-lift)).left_0().w(px(width)).h(px(height)).child(actions))
-                    .with_priority(1)
-            }))
+            // The buttons sit over the poster. Not deferred: the library
+            // clips them as it clips the poster (they must not show over
+            // the Pinned bar when the poster scrolls under it).
+            .children(
+                actions
+                    .map(|actions| div().absolute().top(px(-lift)).left_0().w(px(width)).h(px(height)).child(actions)),
+            )
             // How a pinned game's update is going, top left. Above the
             // buttons (painted after them), so it shows while hovered too.
             .children(badge.map(|badge| {
-                deferred(
-                    div()
-                        .absolute()
-                        .top(px(PIN_INSET - lift))
-                        .left(px(PIN_INSET))
-                        .child(glass_slot(CORNER_BADGE, badge)),
-                )
-                .with_priority(1)
+                div().absolute().top(px(PIN_INSET - lift)).left(px(PIN_INSET)).child(glass_slot(CORNER_BADGE, badge))
             }))
             .child({
                 // One line, cut short with "…"; while hovered, a name that's cut
                 // short slides along to show the rest, and back.
-                // Centred under the poster.
+                // On the left, under the poster.
                 let line = div().h(px(NAME_LINE_HEIGHT)).mt_2().text_sm().font_medium().overflow_hidden();
                 match overflow {
                     Some(overflow) => line.child(div().whitespace_nowrap().child(game.name.clone()).with_animation(
@@ -1760,7 +2015,7 @@ impl MulchApp {
                         marquee(overflow),
                         move |text, t| text.ml(px(-overflow * marquee_offset(t))),
                     )),
-                    None => line.child(div().truncate().text_center().child(game.name.clone())),
+                    None => line.child(div().truncate().child(game.name.clone())),
                 }
             })
             .h(px(height + LABEL_HEIGHT));
@@ -1886,8 +2141,24 @@ impl Render for DraggedGame {
     }
 }
 
-/// Room around the Pinned row's posters for a hovered poster's lift and shadow.
-const PINNED_ROW_ROOM: f32 = 14.;
+/// Room around the Pinned row's posters for a hovered poster's lift and
+/// shadow (which spreads 20 px to the sides, see `poster_shadow`). The same
+/// as the window's side margin, so the row can take all of it.
+const PINNED_ROW_ROOM: f32 = GRID_MARGIN_X;
+
+/// The full Pinned bar's height: its heading, then a row of tiles (or the
+/// drop area while none is pinned), with the space around them.
+fn expanded_bar_height(layout: &GridLayout, pinned_count: usize) -> f32 {
+    let body = if pinned_count > 0 { layout.tile_width * COVER_ASPECT + LABEL_HEIGHT } else { DROP_ZONE_HEIGHT };
+    GRID_PADDING + HEADING_HEIGHT + PINNED_NOTE_HEIGHT + GRID_GAP + body + GRID_GAP + 1.
+}
+
+/// The collapsed Pinned bar: its height, its posters' width and the space
+/// between them, and their corners.
+const PINNED_STRIP_HEIGHT: f32 = 132.;
+const PINNED_STRIP_POSTER: f32 = 72.;
+const PINNED_STRIP_GAP: f32 = 8.;
+const STRIP_RADIUS: f32 = 6.;
 
 /// The empty Pinned section's drop area: its size and its one line.
 const DROP_ZONE_HEIGHT: f32 = 88.;
@@ -2383,6 +2654,9 @@ fn glass_button(id: impl Into<ElementId>, content: AnyElement, size: f32, danger
     div()
         .id(id)
         .size(px(size))
+        // Grown on hover, it is wider than its slot: never shrink it to fit,
+        // so it grows evenly from its centre.
+        .flex_none()
         .flex()
         .items_center()
         .justify_center()
@@ -2412,7 +2686,7 @@ fn size_pill(text: String, dark: bool) -> Div {
         (gpui_kit::white(), shade(0.15), shade(0.85))
     };
     div()
-        .h(px(SIZE_PILL_HEIGHT))
+        .h(px(PIN_BUTTON))
         .px(px(10.))
         .flex()
         .items_center()
@@ -2432,10 +2706,6 @@ fn size_pill(text: String, dark: bool) -> Div {
         .text_color(ink)
         .child(text)
 }
-/// The size pill's height, its distance from the poster's bottom edge, and the space above it.
-const SIZE_PILL_HEIGHT: f32 = 22.;
-const SIZE_PILL_INSET: f32 = 10.;
-const SIZE_PILL_GAP: f32 = 10.;
 
 /// A pinned game's mark in the top right corner, in the size pill's style.
 /// A small round badge for a pinned game's update: a pulsing download arrow
@@ -2443,7 +2713,8 @@ const SIZE_PILL_GAP: f32 = 10.;
 /// clock while it waits for the game to close. The tooltip says it in full.
 fn status_badge(game_id: &str, status: &Status, size: f32, dark: bool, still: bool) -> Stateful<Div> {
     let (fill, ink, edge) = badge_colors(dark);
-    let icon = |path: &'static str| Icon::empty().path(path).size(px(CORNER_BADGE * ICON_FILL)).into_any_element();
+    let icon =
+        |path: &'static str| Icon::empty().path(path).size(px(fitted(CORNER_BADGE, ICON_FILL))).into_any_element();
     let content = match status {
         Status::Updating(Some(percent)) => {
             div().text_size(px(10.)).font_bold().child(format!("{percent}")).into_any_element()
@@ -2473,7 +2744,7 @@ fn status_badge(game_id: &str, status: &Status, size: f32, dark: bool, still: bo
         .border_color(edge)
         .text_color(ink)
         .child(content);
-    with_tooltip(badge, status.label())
+    with_tooltip(badge, status_lines(status))
 }
 
 /// Fill, ink and edge of the small round badges on a poster.
@@ -2499,7 +2770,7 @@ fn pin_badge(dark: bool) -> Div {
         .border_1()
         .border_color(edge)
         .text_color(ink)
-        .child(Icon::empty().path("mulch/pin-filled.svg").size(px(CORNER_BADGE * ICON_FILL)))
+        .child(Icon::empty().path("mulch/pin-filled.svg").size(px(fitted(CORNER_BADGE, ICON_FILL))))
 }
 /// The size of the pin (button while hovered, mark otherwise) and of the
 /// update badge, one size so nothing jumps on hover; and their distance
@@ -2508,13 +2779,21 @@ const CORNER_BADGE: f32 = 28.;
 const PIN_BUTTON: f32 = CORNER_BADGE;
 const PIN_INSET: f32 = 8.;
 
+/// An icon's size in a round button: `fill` of the button, in whole pixels,
+/// and odd or even as the button is, so the icon sits exactly in the centre
+/// (not half a pixel off).
+fn fitted(button: f32, fill: f32) -> f32 {
+    let (button, icon) = (button.round(), (button * fill).round());
+    if (button - icon) % 2. == 0. { icon } else { icon - 1. }
+}
+
 /// A button's slot (only the button itself takes the mouse).
 fn glass_slot(size: f32, button: impl IntoElement) -> Div {
     div().size(px(size)).flex().items_center().justify_center().child(button)
 }
 /// An icon sized for a glass button.
 fn icon_content(icon: IconName, size: f32) -> AnyElement {
-    Icon::new(icon).size(px(size * ICON_FILL)).into_any_element()
+    Icon::new(icon).size(px(fitted(size, ICON_FILL))).into_any_element()
 }
 
 /// A launcher button's size when a game has several, side by side.
@@ -2528,6 +2807,11 @@ const GLYPH_ON_DARK: [u8; 3] = [255, 255, 255];
 const GLYPH_ON_LIGHT: [u8; 3] = [40, 40, 40];
 
 /// Adds a quick tooltip (after `TOOLTIP_DELAY`).
+/// An update status for a tooltip: one line for each of its sentences.
+fn status_lines(status: &Status) -> String {
+    status.label().replace(". ", "\n")
+}
+
 fn with_tooltip(element: Stateful<Div>, text: impl Into<SharedString>) -> Stateful<Div> {
     let text: SharedString = text.into();
     element.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx)).tooltip_show_delay(TOOLTIP_DELAY)
@@ -2751,10 +3035,52 @@ fn settings_pages(app: WeakEntity<MulchApp>) -> Vec<setting::SettingPage> {
         )
         .mx(px(FOCUS_RING_SPACE)),
     );
+    let version = SettingItem::new(
+        "Version",
+        SettingField::render(|_, _, _| {
+            Button::new("check-for-updates").outline().label("Check for updates").on_click(|_, _, _| {
+                // The Store page shows an Update button when there is a newer version.
+                std::thread::spawn(|| {
+                    let _ = mulch_launcher::launch::open_link(STORE_PAGE);
+                });
+            })
+        })
+        .mx(px(FOCUS_RING_SPACE)),
+    )
+    .description(format!("MulchLauncher {}", env!("CARGO_PKG_VERSION")));
     vec![
-        SettingPage::new("General").group(SettingGroup::new().item(start).item(awake)),
+        SettingPage::new("General").group(SettingGroup::new().item(start).item(awake).item(version)),
         SettingPage::new("Appearance").group(SettingGroup::new().item(theme)),
     ]
+}
+
+/// The launcher's name, as said in a sentence ("Show in the Xbox app").
+fn launcher_name(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Xbox => "the Xbox app",
+        Platform::Gog => "GOG Galaxy",
+        other => other.label(),
+    }
+}
+
+/// Asks the user to confirm, then starts the game's uninstaller.
+fn open_uninstall_prompt(uninstall: Action, game: String, window: &mut Window, cx: &mut App) {
+    let title = SharedString::from(format!("Uninstall {game}?"));
+    let text = SharedString::from(format!("This removes {game} and its files from this PC."));
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let (uninstall, game) = (uninstall.clone(), game.clone());
+        alert
+            .title(title.clone())
+            .description(text.clone())
+            .ok_text("Uninstall")
+            .ok_variant(ButtonVariant::Danger)
+            .cancel_text("Cancel")
+            .show_cancel(true)
+            .on_ok(move |_, window, cx| {
+                run_action(&uninstall, &game, window, cx);
+                true
+            })
+    });
 }
 
 /// Asks the user to restart a launcher, so that MulchLauncher can turn on
@@ -2834,11 +3160,39 @@ impl Render for MulchApp {
         {
             self.pinned_scroll.scroll_to_item(ix);
         }
-        let pinned_bar = (!self.games.is_empty()).then(|| self.pinned_bar(pinned_tiles, &layout, cx));
+        // Scrolled down, the Pinned bar collapses to a strip; back at the
+        // top, it opens again. It collapses only if the library still
+        // scrolls with the room that frees, or it would open again at once.
+        let scrolled = f32::from(self.library_scroll.offset().y) < -0.5;
+        let expanded = expanded_bar_height(&layout, pinned_count);
+        if !scrolled {
+            self.pins_collapsed = false;
+        } else if !self.pins_collapsed {
+            let freed = expanded - PINNED_STRIP_HEIGHT;
+            self.pins_collapsed = f32::from(self.library_scroll.max_offset().y) > freed;
+        }
+        if !self.pins_collapsed {
+            self.strip_hovered = None;
+        }
+        // Between the two, the bar's height springs from one to the other,
+        // and the new one fades in.
+        let open = spring("pinned-bar-open", if self.pins_collapsed { 0. } else { 1. }, flight_spring(cx), window, cx);
+        let pinned_bar = (!self.games.is_empty()).then(|| {
+            let (content, shown) = if self.pins_collapsed {
+                (self.pinned_strip(pinned_count, layout.tile_width, window, cx), 1. - open)
+            } else {
+                (self.pinned_bar(pinned_tiles, &layout, cx), open)
+            };
+            div()
+                .flex_shrink_0()
+                .h(px(PINNED_STRIP_HEIGHT + (expanded - PINNED_STRIP_HEIGHT) * open))
+                .overflow_hidden()
+                .child(div().opacity(shown.clamp(0., 1.)).child(content))
+        });
         let mut sections = Vec::new();
-        // The lines between groups go across the whole window, out from the centred grid.
+        // The lines between groups go across the whole window, out from the grid.
         let window_width = f32::from(viewport.width);
-        let line_offset = (window_width - grid_width(layout.columns, layout.tile_width)) / 2.;
+        let line_offset = GRID_MARGIN_X;
         for (section_ix, section) in layout.sections.iter().enumerate() {
             let mut rows = Vec::new();
             for &size in &section.rows {
@@ -2847,11 +3201,11 @@ impl Render for MulchApp {
                     h_flex()
                         .items_start()
                         .gap(px(GRID_GAP))
-                        .justify_center()
+                        .justify_start()
                         .children(std::mem::replace(&mut tiles, rest)),
                 );
             }
-            // Each row and heading is centred. Between groups, a line with
+            // Each row and heading is on the left. Between groups, a line with
             // the same gap above and below the heading.
             sections.push(
                 v_flex()
@@ -2867,7 +3221,7 @@ impl Render for MulchApp {
                             v_flex()
                                 .h(px(HEADING_HEIGHT))
                                 .justify_center()
-                                .items_center()
+                                .items_start()
                                 .child(div().text_xl().font_bold().child(GROUP_NAMES[section.group])),
                         ),
                     )
@@ -2889,14 +3243,21 @@ impl Render for MulchApp {
                     .id("library")
                     .flex_1()
                     .overflow_y_scroll()
+                    .track_scroll(&self.library_scroll)
+                    // After the library has scrolled: collapse or open the Pinned bar.
+                    .on_scroll_wheel(cx.listener(|_, _: &ScrollWheelEvent, window, cx| {
+                        let this = cx.entity();
+                        window.on_next_frame(move |_, cx| this.update(cx, |_, cx| cx.notify()));
+                    }))
                     .pt(px(GRID_PADDING))
                     .pb(px(GRID_PADDING))
                     .px(px(GRID_MARGIN_X))
                     // Played in the last week, then the last month, then the rest.
-                    // The grid is centred (exactly, given the window's snapped widths).
+                    // The grid is on the left (with equal margins at the window's
+                    // snapped widths).
                     .flex()
                     .items_start()
-                    .justify_center()
+                    .justify_start()
                     .when(empty, |this| {
                         this.child(
                             v_flex()

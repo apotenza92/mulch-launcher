@@ -55,6 +55,9 @@ fn game(entry: &UninstallEntry) -> Option<Game> {
         launch,
     );
     game.icon_source = Some(exe);
+    // The EA app's links can launch a game, or open its library or its
+    // store, but not one game's page: the library is the nearest.
+    game.show_in_launcher = Some(Action::Uri("origin2://library/open".into()));
     Some(game)
 }
 

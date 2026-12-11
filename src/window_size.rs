@@ -3,7 +3,7 @@
 //!   icons and buttons need, so they never end up off screen.
 //! - Widths that snap, while the user drags an edge, to exactly fit whole
 //!   columns of tiles, so the grid's margins are always equal. (Maximised or
-//!   screen-snapped windows aren't snapped; the grid is centred instead.)
+//!   screen-snapped windows aren't snapped; the grid stays on the left.)
 //!
 //! All sizes here are logical pixels, converted with the window's DPI.
 

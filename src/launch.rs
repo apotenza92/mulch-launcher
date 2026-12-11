@@ -4,7 +4,7 @@ use crate::scan::Action;
 use std::collections::HashMap;
 use std::io;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{LazyLock, Mutex};
 
@@ -16,6 +16,11 @@ pub fn run(action: &Action) -> io::Result<()> {
         // Handed to whichever app registered the link (not explorer.exe <uri>,
         // which misreads links with query strings and opens a folder instead).
         Action::Uri(uri) => open_link(uri),
+        Action::ShellCommand(line) => {
+            let (program, params) = split_command_line(line)
+                .ok_or_else(|| io::Error::other(format!("couldn't find the program in {line}")))?;
+            shell_execute(program.to_string_lossy().into_owned(), params)
+        }
         Action::StoreApp(app_id) => {
             Command::new("explorer.exe").arg(format!(r"shell:AppsFolder\{app_id}")).spawn().map(|_| ())
         }
@@ -91,26 +96,76 @@ fn xbox_app_link(product_id: &str) -> String {
 }
 
 /// Opens a link with the app registered for it, as if it were clicked.
-/// ShellExecute needs COM on its thread, so it gets a thread of its own.
-fn open_link(link: &str) -> io::Result<()> {
-    let link = link.to_owned();
+/// It waits for the link handler: do not call it on the UI thread.
+pub fn open_link(link: &str) -> io::Result<()> {
+    shell_execute(link.to_owned(), String::new())
+}
+
+/// Opens `file` (a link or a program, with `params`) as if it were clicked.
+/// A program that needs administrator rights asks for them. ShellExecute
+/// needs COM on its thread, so it gets a thread of its own.
+fn shell_execute(file: String, params: String) -> io::Result<()> {
     std::thread::spawn(move || {
         use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
         use windows::Win32::UI::Shell::ShellExecuteW;
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        use windows::core::{HSTRING, w};
+        use windows::core::{HSTRING, PCWSTR, w};
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-        let result = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(&link), None, None, SW_SHOWNORMAL) };
+        let params_w = HSTRING::from(&params);
+        let params_ptr = if params.is_empty() { PCWSTR::null() } else { PCWSTR(params_w.as_ptr()) };
+        let result = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(&file), params_ptr, None, SW_SHOWNORMAL) };
         // Values above 32 mean it worked.
-        if result.0 as isize > 32 { Ok(()) } else { Err(io::Error::other(format!("couldn't open {link}"))) }
+        if result.0 as isize > 32 { Ok(()) } else { Err(io::Error::other(format!("couldn't open {file}"))) }
     })
     .join()
     .unwrap_or_else(|_| Err(io::Error::other("the link handler stopped")))
 }
 
+/// Splits a registry command line into its program and the rest. The
+/// program can be in quotes, or not in quotes and with spaces in its path
+/// (`C:\Program Files\Game\unins000.exe /x`): then the shortest start of
+/// the line that is a file is the program, as Windows itself reads it.
+fn split_command_line(line: &str) -> Option<(PathBuf, String)> {
+    let line = line.trim();
+    if let Some(rest) = line.strip_prefix('"') {
+        let end = rest.find('"')?;
+        return Some((PathBuf::from(&rest[..end]), rest[end + 1..].trim().to_string()));
+    }
+    let mut ends: Vec<usize> = line.match_indices(' ').map(|(ix, _)| ix).collect();
+    ends.push(line.len());
+    ends.into_iter()
+        .map(|end| (&line[..end], line[end..].trim()))
+        .find(|(program, _)| Path::new(program).is_file())
+        // A program on the PATH (MsiExec.exe /X{...}).
+        .or_else(|| line.split_once(' ').or(Some((line, ""))))
+        .map(|(program, params)| (PathBuf::from(program), params.trim().to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splits_registry_command_lines() {
+        let quoted = r#""C:\Program Files\Game\uninstall.exe" -uninstall=gta3"#;
+        assert_eq!(
+            split_command_line(quoted),
+            Some((PathBuf::from(r"C:\Program Files\Game\uninstall.exe"), "-uninstall=gta3".into()))
+        );
+        assert_eq!(
+            split_command_line(r#""C:\unins000.exe""#),
+            Some((PathBuf::from(r"C:\unins000.exe"), String::new()))
+        );
+        // Not in quotes: the shortest start of the line that is a file.
+        let windows = std::env::var("SystemRoot").unwrap();
+        let line = format!(r"{windows}\System32\notepad.exe /x");
+        assert_eq!(
+            split_command_line(&line),
+            Some((PathBuf::from(format!(r"{windows}\System32\notepad.exe")), "/x".into()))
+        );
+        // A program on the PATH.
+        assert_eq!(split_command_line("MsiExec.exe /X{1234}"), Some((PathBuf::from("MsiExec.exe"), "/X{1234}".into())));
+    }
     use std::time::{Duration, Instant};
 
     /// Battle.net uninstall strings look like

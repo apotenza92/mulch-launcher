@@ -1,7 +1,8 @@
 //! The UI kit's built-in assets, plus a filled play icon of our own, based on
 //! Lucide's (see `assets/icons/LICENSE-LUCIDE`), and Lucide's monitor (for the
-//! theme button), open folder (for showing an added game in File Explorer)
-//! and pin (outline and filled, for pinning a game).
+//! theme button), open folder (for showing an added game in File Explorer),
+//! pin (outline and filled, for pinning a game) and trash (for uninstalling a
+//! game).
 
 use gpui_kit::{AssetSource, SharedString};
 use std::borrow::Cow;
@@ -16,6 +17,7 @@ const OWN: &[(&str, &[u8])] = &[
     ("mulch/download.svg", include_bytes!("../assets/icons/download.svg")),
     ("mulch/clock.svg", include_bytes!("../assets/icons/clock.svg")),
     ("mulch/pin-filled.svg", include_bytes!("../assets/icons/pin-filled.svg")),
+    ("mulch/trash.svg", include_bytes!("../assets/icons/trash.svg")),
 ];
 
 impl AssetSource for Assets {
