@@ -29,7 +29,7 @@ windows = "0.61"
 # finding games lives in the crates/ libraries.
 [package]
 name = "mulch-launcher"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 description = "The low-maintenance game launcher: every installed game, from every platform, with zero setup."
 license = "MIT"
@@ -54,7 +54,7 @@ winreg = { workspace = true }
 windows = { workspace = true, features = [
     "Foundation", "UI_Shell", "Win32_Foundation", "Win32_System_Com", "Win32_UI_HiDpi",
     "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_Storage_Packaging_Appx",
-    "Win32_UI_WindowsAndMessaging", "ApplicationModel", "ApplicationModel_Activation",
+    "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "ApplicationModel", "ApplicationModel_Activation",
     "Win32_System_Threading", "Win32_Security", "Win32_System_Power",
 ] }
 raw-window-handle = "0.6"

@@ -48,6 +48,14 @@ pub fn fill_missing(games: &mut [Game]) {
     }
 }
 
+/// A manually chosen toolbar executable, on a background thread.
+pub fn executable_icon(path: &Path) -> Option<PathBuf> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    cached_icon(path)
+}
+
 /// Same for launcher buttons.
 pub fn fill_launchers(launchers: &mut [Launcher]) {
     unsafe {

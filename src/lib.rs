@@ -8,6 +8,7 @@ pub mod layout;
 pub mod scan;
 pub mod settings;
 pub mod sizes;
+pub mod toolbar;
 pub mod updates;
 
 /// Startup timing, for development: with `MULCH_TRACE` set, each call
