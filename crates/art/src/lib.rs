@@ -48,12 +48,27 @@ pub fn fill_missing(games: &mut [Game]) {
     }
 }
 
-/// A manually chosen toolbar executable, on a background thread.
-pub fn executable_icon(path: &Path) -> Option<PathBuf> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
-    cached_icon(path)
+/// Windows AppsFolder icon handlers need a single-threaded apartment.
+/// GPUI worker threads may already be initialised for a different COM model.
+pub fn shortcut_icons(paths: Vec<PathBuf>) -> Vec<(PathBuf, PathBuf)> {
+    std::thread::spawn(move || {
+        if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
+            return Vec::new();
+        }
+        let icons = paths
+            .into_iter()
+            .filter_map(|path| {
+                let icon = cached_icon(&path)?;
+                Some((path, icon))
+            })
+            .collect();
+        unsafe {
+            windows::Win32::System::Com::CoUninitialize();
+        }
+        icons
+    })
+    .join()
+    .unwrap_or_default()
 }
 
 /// Same for launcher buttons.
@@ -315,7 +330,14 @@ fn cached_icon(source: &Path) -> Option<PathBuf> {
     // parsing-name lookup rejects.
     let source = PathBuf::from(source.to_string_lossy().replace('/', "\\"));
     let source = source.as_path();
-    let cached = cache_dir()?.join(format!("{}-icon.png", cache_key(source)?));
+    let key = if source.starts_with("shell:AppsFolder") {
+        let mut hash = DefaultHasher::new();
+        source.hash(&mut hash);
+        format!("app-{:016x}", hash.finish())
+    } else {
+        cache_key(source)?
+    };
+    let cached = cache_dir()?.join(format!("{key}-icon.png"));
     if cached.is_file() {
         return Some(cached);
     }

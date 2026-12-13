@@ -9,6 +9,65 @@ pub struct Toolbar {
     order: Vec<String>,
     hidden: BTreeSet<String>,
     custom: Vec<PathBuf>,
+    programs: Vec<Program>,
+}
+
+/// A Windows AppsFolder item. Its parsing name preserves Store app IDs and
+/// Start menu shortcut arguments that a raw executable path would lose.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Program {
+    pub name: String,
+    pub app_id: String,
+}
+
+impl Program {
+    pub fn icon_source(&self) -> PathBuf {
+        PathBuf::from(format!(r"shell:AppsFolder\{}", self.app_id))
+    }
+
+    pub fn existing<'a>(&self, apps: &'a [Shortcut]) -> Option<&'a Shortcut> {
+        apps.iter().find(|a| {
+            matches!(&a.action, Action::StoreApp(id) if id.eq_ignore_ascii_case(&self.app_id))
+                || (!matches!(&a.action, Action::StoreApp(_)) && a.name.eq_ignore_ascii_case(&self.name))
+        })
+    }
+}
+
+/// Enumerate the shell's Applications folder on a background thread.
+pub fn installed_programs() -> windows::core::Result<Vec<Program>> {
+    use windows::Win32::{System::Com::*, UI::Shell::*};
+    unsafe fn text(item: &IShellItem, kind: SIGDN) -> Option<String> {
+        unsafe {
+            let value = item.GetDisplayName(kind).ok()?;
+            let result = value.to_string().ok();
+            CoTaskMemFree(Some(value.0.cast()));
+            result.filter(|s| !s.trim().is_empty())
+        }
+    }
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let result = (|| {
+            let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)?;
+            let entries: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
+            let mut programs = Vec::new();
+            loop {
+                let mut slot = [None];
+                entries.Next(&mut slot, None)?;
+                let Some(item) = slot[0].take() else { break };
+                if let (Some(name), Some(app_id)) =
+                    (text(&item, SIGDN_NORMALDISPLAY), text(&item, SIGDN_PARENTRELATIVEPARSING))
+                {
+                    programs.push(Program { name, app_id });
+                }
+            }
+            programs.sort_by_cached_key(|app| app.name.to_lowercase());
+            Ok(programs)
+        })();
+        if initialized {
+            CoUninitialize();
+        }
+        result
+    }
 }
 
 #[derive(Clone)]
@@ -48,6 +107,17 @@ impl Toolbar {
                 social: false,
             });
         }
+        for program in &self.programs {
+            apps.push(Shortcut {
+                id: format!("app:{}", program.app_id),
+                name: program.name.clone(),
+                action: Action::StoreApp(program.app_id.clone()),
+                icon: None,
+                hidden: false,
+                custom: true,
+                social: false,
+            });
+        }
         apps.sort_by_key(|a| (a.hidden, self.order.iter().position(|key| key == &a.id).unwrap_or(usize::MAX)));
         apps
     }
@@ -72,8 +142,21 @@ impl Toolbar {
         Ok(())
     }
 
+    pub fn add_program(&mut self, program: Program, apps: &[Shortcut]) {
+        if let Some(existing) = program.existing(apps) {
+            self.show(&existing.id);
+            return;
+        }
+        self.remember(apps);
+        self.order.push(format!("app:{}", program.app_id));
+        self.programs.push(program);
+    }
+
     pub fn remove(&mut self, id: &str) {
-        if id.starts_with("custom:") {
+        if let Some(key) = id.strip_prefix("app:") {
+            self.programs.retain(|p| p.app_id != key);
+            self.order.retain(|key| key != id);
+        } else if id.starts_with("custom:") {
             self.custom.retain(|path| custom_id(path) != id);
             self.order.retain(|key| key != id);
         } else {
@@ -93,8 +176,8 @@ impl Toolbar {
         }
     }
 
-    /// Move to the target slot, preserving the order of everything in between.
-    pub fn move_app(&mut self, apps: &[Shortcut], id: &str, target: &str) {
+    /// Insert on the same side of the target as the insertion line.
+    pub fn move_app(&mut self, apps: &[Shortcut], id: &str, target: &str, after: bool) {
         let visible = |key: &str| apps.iter().any(|a| a.id == key && !a.hidden);
         if id == target || !visible(id) || !visible(target) {
             return;
@@ -103,14 +186,15 @@ impl Toolbar {
         let index = |key: &str| self.order.iter().position(|s| s == key).unwrap();
         let (from, to) = (index(id), index(target));
         let moved = self.order.remove(from);
-        self.order.insert(to, moved);
+        let position = to - usize::from(from < to) + usize::from(after);
+        self.order.insert(position, moved);
     }
 
     pub fn automatic_order(&self) -> bool {
         self.order.is_empty()
     }
-    pub fn paths(&self) -> impl Iterator<Item = &PathBuf> {
-        self.custom.iter()
+    pub fn paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.custom.iter().cloned().chain(self.programs.iter().map(Program::icon_source))
     }
 }
 
@@ -123,6 +207,26 @@ mod tests {
     use super::*;
     use crate::{scan::Platform, settings::Settings};
     #[test]
+    fn insert_on_either_side_and_remove_start_apps() {
+        let mut bar = Toolbar::default();
+        let steam = Launcher::from_exe(Platform::Steam, "Steam", "steam.exe".into());
+        let epic = Launcher::from_exe(Platform::Epic, "Epic", "epic.exe".into());
+        let apps = bar.shortcuts([&steam, &epic].into_iter());
+        let program = Program { name: "Calculator".into(), app_id: "Calculator!App".into() };
+        bar.add_program(program.clone(), &apps);
+        let apps = bar.shortcuts([&steam, &epic].into_iter());
+        let key = &apps[2].id;
+        bar.move_app(&apps, key, "Steam", true);
+        assert_eq!(bar.shortcuts([&steam, &epic].into_iter())[1].id, *key);
+        bar.move_app(&apps, key, "Steam", false);
+        bar.move_app(&apps, key, "Epic", false);
+        assert_eq!(bar.shortcuts([&steam, &epic].into_iter())[1].id, *key);
+        bar.add_program(program, &apps);
+        bar.remove(key);
+        assert_eq!(bar.shortcuts([&steam, &epic].into_iter()).len(), 2);
+    }
+
+    #[test]
     fn customisations_survive_rescans_and_old_settings_still_discover_apps() {
         let mut bar = serde_json::from_str::<Settings>("{}").unwrap().toolbar;
         let steam = Launcher::from_exe(Platform::Steam, "Steam", "steam.exe".into());
@@ -134,13 +238,13 @@ mod tests {
         let id = &apps[2].id;
         assert!(bar.add("music.EXE".into(), &apps).is_err());
         assert!(bar.add("readme.txt".into(), &apps).is_err());
-        bar.move_app(&apps, id, "Steam");
+        bar.move_app(&apps, id, "Steam", false);
         let apps = bar.shortcuts([&steam, &epic].into_iter());
         assert_eq!(apps[0].name, "Music");
         assert_eq!(apps[1].name, "Steam");
-        bar.move_app(&apps, id, "Epic");
+        bar.move_app(&apps, id, "Epic", true);
         assert_eq!(bar.shortcuts([&steam, &epic].into_iter())[2].name, "Music");
-        bar.move_app(&apps, id, "Steam");
+        bar.move_app(&apps, id, "Steam", false);
         bar.remove("Steam");
         let mut bar: Toolbar = serde_json::from_str(&serde_json::to_string(&bar).unwrap()).unwrap();
         let apps = bar.shortcuts([&epic, &steam].into_iter());

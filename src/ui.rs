@@ -90,6 +90,7 @@ struct MulchApp {
     sized_icons: HashMap<PathBuf, PathBuf>,
     shortcut_icons: HashMap<PathBuf, PathBuf>,
     shortcut_scroll: ScrollHandle,
+    app_picker: Option<toolbar::Picker>,
     confirm_shortcut: Option<String>,
     dragging_shortcut: bool,
     shortcut_error: Option<String>,
@@ -236,6 +237,7 @@ impl MulchApp {
             sized_icons: HashMap::new(),
             shortcut_icons: HashMap::new(),
             shortcut_scroll: ScrollHandle::new(),
+            app_picker: None,
             confirm_shortcut: None,
             dragging_shortcut: false,
             shortcut_error: None,
@@ -1374,7 +1376,7 @@ impl MulchApp {
             .iter()
             .chain(&self.social)
             .filter_map(|l| l.icon.clone())
-            .chain(self.shortcut_icons.values().cloned())
+            .chain(self.settings.toolbar.paths().filter_map(|p| self.shortcut_icons.get(&p).cloned()))
             .filter(|icon| !self.sized_icons.contains_key(icon))
             .collect();
         if wanted.is_empty() {
@@ -1531,6 +1533,7 @@ impl MulchApp {
     }
 
     fn close_popup(&mut self, cx: &mut Context<Self>) -> Option<Popup> {
+        self.app_picker = None;
         self.confirm_shortcut = None;
         self.shortcut_error = None;
         self.popup_focus = None;
@@ -1730,7 +1733,7 @@ impl MulchApp {
                 .text_sm()
                 .text_color(muted)
                 .child(Spinner::new().small().color(muted))
-                .child("Looking for games outside your launchers?")
+                .child("Looking for games outside your launchers…")
                 .into_any_element(),
             Some(found) if found.is_empty() => div()
                 .text_sm()
@@ -1770,7 +1773,7 @@ impl MulchApp {
                     .justify_end()
                     .child(
                         Button::new("add-browse")
-                            .label("Browse?")
+                            .label("Browse…")
                             .when(has_suggestions, |button| button.outline())
                             .when(!has_suggestions, |button| button.primary())
                             .on_click(cx.listener(|app, _, _, cx| app.browse_for_games(cx))),
