@@ -1,12 +1,12 @@
-//! The main window: a slim title bar, every detected game as a tile, grouped
-//! by when it was last played, and a bottom bar with Settings, the launchers
-//! and chat apps, and Add a game.
+//! Library controls above the game grid, app shortcuts below it.
 
 mod toolbar;
 
 use gpui_kit::base::{Presence, Spring, Stagger, StaggerOrigin, Transition, spring};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::theme::{ActiveTheme, Theme, ThemeMode};
 use gpui_kit::component::tooltip::Tooltip;
@@ -18,11 +18,10 @@ use mulch_discover::Suggestion;
 use mulch_history::{self as history, History};
 use mulch_launcher::launch;
 use mulch_launcher::layout::{
-    COVER_ASPECT, GRID_GAP, GridLayout, HEADING_HEIGHT, LABEL_HEIGHT, TILE_WIDTH, grid_width, layout as grid_layout,
-    prompt_placement,
+    COVER_ASPECT, GRID_GAP, HEADING_HEIGHT, LABEL_HEIGHT, TILE_WIDTH, columns, grid_width, prompt_placement,
 };
 use mulch_launcher::scan::{self, Action, Art, Game, Launcher, Platform, ScanResult};
-use mulch_launcher::settings::{Settings, ThemeChoice, WindowPlace};
+use mulch_launcher::settings::{GameSort, Settings, ThemeChoice, WindowPlace};
 use mulch_launcher::sizes::{self, Sizes};
 use mulch_launcher::updates::{self, Status, Updater};
 use mulch_manual as manual;
@@ -90,6 +89,9 @@ struct MulchApp {
     sized_icons: HashMap<PathBuf, PathBuf>,
     shortcut_icons: HashMap<PathBuf, PathBuf>,
     shortcut_scroll: ScrollHandle,
+    search: Entity<InputState>,
+    _search_subscription: Subscription,
+    compact_search_open: bool,
     app_picker: Option<toolbar::Picker>,
     confirm_shortcut: Option<String>,
     dragging_shortcut: bool,
@@ -195,6 +197,7 @@ const PLAY_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(
 
 /// Programs on this PC that look like games, to add with a tick.
 struct AddPanel {
+    anchor_x: Pixels,
     /// None while still looking.
     suggestions: Option<Vec<Suggestion>>,
     selected: HashSet<PathBuf>,
@@ -203,6 +206,12 @@ struct AddPanel {
 impl MulchApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         mulch_launcher::trace::mark("app new");
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search games"));
+        let search_subscription = cx.subscribe(&search, |app, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                app.reset_library(cx);
+            }
+        });
         let mut app = Self {
             games: Vec::new(),
             launchers: Vec::new(),
@@ -237,6 +246,9 @@ impl MulchApp {
             sized_icons: HashMap::new(),
             shortcut_icons: HashMap::new(),
             shortcut_scroll: ScrollHandle::new(),
+            search,
+            _search_subscription: search_subscription,
+            compact_search_open: false,
             app_picker: None,
             confirm_shortcut: None,
             dragging_shortcut: false,
@@ -384,9 +396,25 @@ impl MulchApp {
         .detach();
     }
 
-    /// Pinned games first, then the rest; each most recently played first.
+    /// Keep pinned games at the front for the separate bar.
     fn sort_games(&mut self) {
-        self.history.sort(&mut self.games);
+        use std::cmp::Reverse;
+        match self.settings.game_sort {
+            GameSort::LastPlayed => self.history.sort(&mut self.games),
+            GameSort::NameDescending => self.games.sort_by_cached_key(|g| Reverse(g.name.to_lowercase())),
+            order => {
+                self.games.sort_by_cached_key(|g| g.name.to_lowercase());
+                match order {
+                    GameSort::Largest => self.games.sort_by_key(|g| Reverse(self.sizes.get(&g.id))),
+                    GameSort::Smallest => self.games.sort_by_key(|g| {
+                        let size = self.sizes.get(&g.id);
+                        (size.is_none(), size)
+                    }),
+                    GameSort::Launcher => self.games.sort_by_key(|g| g.platform.label()),
+                    _ => {}
+                }
+            }
+        }
         let pinned = &self.settings.pinned;
         self.games.sort_by_key(|g| !pinned.contains(&g.id));
     }
@@ -405,7 +433,7 @@ impl MulchApp {
             .px(px(GRID_MARGIN_X))
             .justify_center()
             .items_start()
-            .child(div().text_xl().font_bold().child(GROUP_NAMES[0]))
+            .child(div().text_xl().font_bold().child("Pinned"))
             .child(div().h(px(PINNED_NOTE_HEIGHT)).text_sm().whitespace_nowrap().text_color(muted).child(PINNED_NOTE));
         let body = if empty {
             div().text_sm().text_color(muted).child("Drop here to pin").into_any_element()
@@ -473,19 +501,19 @@ impl MulchApp {
     /// on it is pinned.
     fn pinned_strip(
         &self,
-        pinned_count: usize,
+        pinned: &[&Game],
         tile_width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
         let border = theme.border;
-        let pinned = &self.games[..pinned_count.min(self.games.len())];
         let height = PINNED_STRIP_POSTER * COVER_ASPECT;
         let window_width = f32::from(window.viewport_size().width);
         let scroll_x = f32::from(self.pinned_strip_scroll.offset().x);
         let posters: Vec<AnyElement> = pinned
             .iter()
+            .copied()
             .enumerate()
             .map(|(ix, game)| {
                 let id = game.id.clone();
@@ -506,7 +534,10 @@ impl MulchApp {
                     let to_play = game.clone();
                     let leave = id.clone();
                     let height = width * COVER_ASPECT;
-                    let actions = self.poster_actions(game, (width, height), window, cx).opacity(grown);
+                    let actions = self
+                        .poster_actions(game, (width, height), window, cx)
+                        .children(self.poster_size(game, cx.theme().mode.is_dark()))
+                        .opacity(grown);
                     let card = div()
                         .id(ElementId::Name(format!("strip-card-{}", game.id).into()))
                         .absolute()
@@ -868,7 +899,7 @@ impl MulchApp {
         text.chars().take(127).collect()
     }
 
-    /// Re-sorts most recently played first (never-played games A-Z).
+    /// Refresh play history before applying the selected order.
     fn resort(&mut self, cx: &mut Context<Self>) {
         self.history.refresh_windows_record();
         self.sort_games();
@@ -1008,7 +1039,11 @@ impl MulchApp {
                     return;
                 }
             }
-            this.update(cx, |app, _| {
+            this.update(cx, |app, cx| {
+                if matches!(app.settings.game_sort, GameSort::Largest | GameSort::Smallest) {
+                    app.sort_games();
+                    cx.notify();
+                }
                 app.measuring = false;
                 app.sizes.save();
             })
@@ -1313,8 +1348,14 @@ impl MulchApp {
             glass_slot(PIN_BUTTON, button).absolute().top(px(top)).left(px(PIN_INSET))
         });
 
+        div().absolute().top_0().left_0().size_full().child(play).child(pin).children(trash).child(
+            h_flex().absolute().left_0().right_0().bottom(px(row_bottom)).justify_center().gap_2().children(actions),
+        )
+    }
+
+    fn poster_size(&self, game: &Game, dark: bool) -> Option<Div> {
         // How much disk the game takes, once it's been measured: top centre.
-        let size_pill = self.sizes.get(&game.id).map(|bytes| {
+        self.sizes.get(&game.id).map(|bytes| {
             h_flex()
                 .absolute()
                 .left_0()
@@ -1322,27 +1363,9 @@ impl MulchApp {
                 .top(px(PIN_INSET))
                 .justify_center()
                 .child(size_pill(sizes::format(bytes), dark))
-        });
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .child(play)
-            .child(pin)
-            .children(trash)
-            .child(
-                h_flex()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom(px(row_bottom))
-                    .justify_center()
-                    .gap_2()
-                    .children(actions),
-            )
-            .children(size_pill)
+        })
     }
+
     fn apply_art(&mut self, games: Vec<Game>, launchers: Vec<Launcher>, cx: &mut Context<Self>) {
         // Icons may have been added or replaced with trimmed copies.
         let game_art: HashMap<String, Art> = games.into_iter().filter_map(|g| Some((g.id, g.art?))).collect();
@@ -1480,8 +1503,8 @@ impl MulchApp {
 
     /// Opens "Add game manually" and starts looking for games on this PC
     /// that no launcher knows about.
-    fn open_add_panel(&mut self, cx: &mut Context<Self>) {
-        self.popups.push_back(Popup::Add(AddPanel { suggestions: None, selected: HashSet::new() }));
+    fn open_add_panel(&mut self, anchor_x: Pixels, cx: &mut Context<Self>) {
+        self.popups.push_back(Popup::Add(AddPanel { anchor_x, suggestions: None, selected: HashSet::new() }));
         cx.notify();
         let known = scan::known_folders(&self.games, self.launchers.iter().chain(&self.social));
         cx.spawn(async move |this, cx| {
@@ -1614,42 +1637,130 @@ impl MulchApp {
             .into_any_element()
     }
 
-    /// The bar at the bottom of the window: Settings on the left, the
-    /// launchers and chat apps in the centre, Add a game on the right.
-    fn bottom_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let add = quick_tooltip(
-            "add-game-tip",
-            "Add game manually",
-            bar_button("add-game", Icon::new(IconName::Plus), cx)
-                .on_mouse_down(MouseButton::Left, cx.listener(|app, _, _, cx| app.open_add_panel(cx))),
-        );
-        let settings = quick_tooltip(
-            "settings-tip",
-            "Settings",
-            bar_button("settings", Icon::empty().path("mulch/settings.svg"), cx).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|app, _, _, cx| {
-                    app.popups.push_back(Popup::Settings { startup_error: None });
-                    cx.notify();
-                }),
-            ),
-        );
+    fn reset_library(&mut self, cx: &mut Context<Self>) {
+        self.hovered_tile = None;
+        self.library_scroll.set_offset(Point::default());
+        self.pinned_scroll.set_offset(Point::default());
+        self.pinned_strip_scroll.set_offset(Point::default());
+        cx.notify();
+    }
+
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.compact_search_open = false;
+        self.search.update(cx, |input, cx| input.set_value("", window, cx));
+        window.blur(cx);
+        self.reset_library(cx);
+    }
+
+    fn top_bar(&self, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        // Reserve room for the open search field so typing never hides the labels.
+        let compact = width < px(640.);
+        let button = |id: &'static str, icon: Icon, label: &'static str| {
+            Button::new(id)
+                .ghost()
+                .h(px(LAUNCHER_SIZE))
+                .flex_shrink_0()
+                .when(compact, |b| b.w(px(LAUNCHER_SIZE)).tooltip(label))
+                .child(h_flex().gap_2().child(icon.size(px(BAR_ICON))).when(!compact, |row| row.child(label)))
+        };
+        let add = button("add-game", Icon::new(IconName::Plus), "Add game")
+            .on_click(cx.listener(|app, event: &ClickEvent, _, cx| app.open_add_panel(event.position().x, cx)));
+        let settings = button("settings", Icon::empty().path("mulch/settings.svg"), "Settings").on_click(cx.listener(
+            |app, _, _, cx| {
+                app.popups.push_back(Popup::Settings { startup_error: None });
+                cx.notify();
+            },
+        ));
         let theme = cx.theme();
         let (background, border) = (theme.background, theme.border);
-        // The two buttons are the same width, so the launchers are centred.
+        let owner = cx.entity().downgrade();
+        let selected = self.settings.game_sort;
+        let sort = button("sort-games", Icon::empty().path("mulch/sort.svg"), "Sort").dropdown_menu_with_anchor(
+            Anchor::TopLeft,
+            move |mut menu, _, _| {
+                for (order, label) in [
+                    (GameSort::LastPlayed, "Last played"),
+                    (GameSort::Name, "Title (A\u{2013}Z)"),
+                    (GameSort::NameDescending, "Title (Z\u{2013}A)"),
+                    (GameSort::Largest, "Size (largest first)"),
+                    (GameSort::Smallest, "Size (smallest first)"),
+                    (GameSort::Launcher, "Launcher"),
+                ] {
+                    let owner = owner.clone();
+                    menu = menu.item(PopupMenuItem::new(label).checked(selected == order).on_click(move |_, _, cx| {
+                        owner
+                            .update(cx, |app, cx| {
+                                app.settings.game_sort = order;
+                                app.settings.save();
+                                app.sort_games();
+                                app.reset_library(cx);
+                            })
+                            .ok();
+                    }));
+                }
+                menu
+            },
+        );
+        let has_query = !self.search.read(cx).value().is_empty();
+        let search = if !compact || self.compact_search_open || has_query {
+            let close = Button::new("close-search")
+                .ghost()
+                .xsmall()
+                .icon(IconName::Close)
+                .tooltip(if compact { "Close search" } else { "Clear search" })
+                .on_click(cx.listener(|app, _, window, cx| app.clear_search(window, cx)));
+            div()
+                .w(px(240.))
+                .min_w_0()
+                .child(
+                    Input::new(&self.search)
+                        // Leave the full line height available for descenders.
+                        .py_1()
+                        .prefix(Icon::new(IconName::Search))
+                        .when(compact || has_query, |field| field.suffix(close)),
+                )
+                .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        app.clear_search(window, cx);
+                    }
+                }))
+                .into_any_element()
+        } else {
+            button("search-games", Icon::new(IconName::Search), "Search")
+                .on_click(cx.listener(|app, _, window, cx| {
+                    app.compact_search_open = true;
+                    app.search.update(cx, |input, cx| input.focus(window, cx));
+                    cx.notify();
+                }))
+                .into_any_element()
+        };
         let bar = h_flex()
             .size_full()
             .bg(background)
-            .border_t_1()
+            .border_b_1()
             .border_color(border)
             .px(px(GRID_MARGIN_X))
-            .gap(px(BOTTOM_BAR_GAP))
+            .gap_2()
             .items_center()
             .child(settings)
-            .child(h_flex().flex_1().min_w_0().justify_center().child(self.launcher_row(cx)))
-            .child(add);
+            .child(add)
+            .child(div().flex_1())
+            .child(sort)
+            .child(search);
         let bar = deferred(bar).with_priority(2);
         div().h(px(TOOLBAR_HEIGHT)).flex_shrink_0().child(bar).into_any_element()
+    }
+
+    fn bottom_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let bar = h_flex()
+            .size_full()
+            .bg(cx.theme().background)
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .px(px(GRID_MARGIN_X))
+            .justify_center()
+            .child(self.launcher_row(cx));
+        div().h(px(TOOLBAR_HEIGHT)).flex_shrink_0().child(deferred(bar).with_priority(2)).into_any_element()
     }
 
     /// Applies the chosen theme (for "same as Windows", whichever Windows is using).
@@ -1664,26 +1775,6 @@ impl MulchApp {
         Theme::change(theme_mode(choice, cx.window_appearance()), None, cx);
         finish_theme(cx);
         cx.refresh_windows();
-    }
-
-    /// How many games are pinned, and of the rest, how many were played in
-    /// the last week, the last month (but not the last week) and before that
-    /// or never. Games are sorted that way, so each group follows the one before.
-    fn recency_groups(&self) -> [usize; 4] {
-        const DAY: u64 = 24 * 60 * 60;
-        let now = history::now();
-        let mut groups = [0; 4];
-        for game in &self.games {
-            let age = self.history.last_played(game).map(|when| now.saturating_sub(when));
-            let group = match age {
-                _ if self.is_pinned(game) => 0,
-                Some(age) if age <= 7 * DAY => 1,
-                Some(age) if age <= 30 * DAY => 2,
-                _ => 3,
-            };
-            groups[group] += 1;
-        }
-        groups
     }
 
     /// Saves the window's place and size in the settings, half a second after
@@ -1742,7 +1833,8 @@ impl MulchApp {
                 .into_any_element(),
             Some(found) => v_flex()
                 .id("suggestions")
-                .max_h(px((f32::from(window.viewport_size().height) - TOOLBAR_HEIGHT - 164.).clamp(64., 320.)))
+                .max_h(px((f32::from(window.viewport_size().height - TITLE_BAR_HEIGHT) - TOOLBAR_HEIGHT - 164.)
+                    .clamp(64., 320.)))
                 .overflow_y_scroll()
                 .children(found.iter().enumerate().map(|(ix, suggestion)| {
                     let exe = suggestion.exe.clone();
@@ -1791,15 +1883,8 @@ impl MulchApp {
             .into_any_element()
     }
 
-    fn tile(
-        &self,
-        ix: usize,
-        game: &Game,
-        layout: &GridLayout,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (width, height) = (layout.tile_width, layout.tile_width * COVER_ASPECT);
+    fn tile(&self, ix: usize, game: &Game, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let (width, height) = (TILE_WIDTH, TILE_WIDTH * COVER_ASPECT);
 
         let clicked = game.clone();
         let hovered = self.hovered_tile == Some(ix);
@@ -1807,6 +1892,7 @@ impl MulchApp {
         let reveal = Presence::new(ElementId::Name(format!("actions-{}", game.id).into()), hovered)
             .transition(motion(cx, hovered))
             .sample(window, cx);
+        let show_size = matches!(self.settings.game_sort, GameSort::Largest | GameSort::Smallest);
         let actions = reveal
             .should_render()
             .then(|| self.poster_actions(game, (width, height), window, cx).opacity(reveal.progress));
@@ -1918,7 +2004,11 @@ impl MulchApp {
                     .rounded(px(TILE_RADIUS))
                     .bg(theme.muted)
                     .when(lift > 0., |poster| poster.shadow(poster_shadow(lift / HOVER_LIFT)))
-                    .child(poster),
+                    .child(poster)
+                    .when(show_size || reveal.should_render(), |poster| {
+                        let opacity = if show_size { 1. } else { reveal.progress };
+                        poster.children(self.poster_size(game, theme.mode.is_dark()).map(|pill| pill.opacity(opacity)))
+                    }),
             )
             // A pinned game's pin, while not hovered (hovered, the pin button shows).
             .when(!hovered && self.is_pinned(game), |tile| {
@@ -1940,7 +2030,6 @@ impl MulchApp {
             .child({
                 // One line, cut short with "…"; while hovered, a name that's cut
                 // short slides along to show the rest, and back.
-                // On the left, under the poster.
                 let line = div().h(px(NAME_LINE_HEIGHT)).mt_2().text_sm().font_medium().overflow_hidden();
                 match overflow {
                     Some(overflow) => line.child(div().whitespace_nowrap().child(game.name.clone()).with_animation(
@@ -1948,7 +2037,7 @@ impl MulchApp {
                         marquee(overflow),
                         move |text, t| text.ml(px(-overflow * marquee_offset(t))),
                     )),
-                    None => line.child(div().truncate().child(game.name.clone())),
+                    None => line.child(div().w_full().text_center().truncate().child(game.name.clone())),
                 }
             })
             .h(px(height + LABEL_HEIGHT));
@@ -2080,12 +2169,12 @@ impl Render for DraggedGame {
 const PINNED_ROW_ROOM: f32 = GRID_MARGIN_X;
 
 /// The full Pinned bar, including the heading and space around the row.
-fn expanded_bar_height(layout: &GridLayout) -> f32 {
+fn expanded_bar_height() -> f32 {
     GRID_PADDING
         + HEADING_HEIGHT
         + PINNED_NOTE_HEIGHT
         + GRID_GAP
-        + layout.tile_width * COVER_ASPECT
+        + TILE_WIDTH * COVER_ASPECT
         + LABEL_HEIGHT
         + GRID_GAP
         + 1.
@@ -2314,8 +2403,6 @@ fn marquee_offset(t: f32) -> f32 {
         t => 1. - ease((t - 0.7) / 0.3),
     }
 }
-/// Labels for the recency groups (see `recency_groups`).
-const GROUP_NAMES: [&str; 4] = ["Pinned", "Played in the last week", "Played in the last month", "Everything else"];
 /// The height of the note under the "Pinned" heading.
 const PINNED_NOTE_HEIGHT: f32 = 20.;
 /// Under the "Pinned" heading: what pinning does.
@@ -2456,20 +2543,6 @@ fn artwork(game: &Game, width: f32, backdrops: &HashMap<PathBuf, PathBuf>) -> An
     }
 }
 
-/// A toolbar button the size of the launcher buttons, with an icon.
-fn bar_button(id: &'static str, icon: Icon, cx: &App) -> Stateful<Div> {
-    let theme = cx.theme();
-    div()
-        .id(id)
-        .size(px(LAUNCHER_SIZE))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_md()
-        .text_color(theme.foreground)
-        .hover(|style| style.bg(theme.list_hover))
-        .child(icon.size(px(BAR_ICON)))
-}
 /// A toolbar button's icon size.
 const BAR_ICON: f32 = 20.;
 
@@ -2489,10 +2562,8 @@ fn launcher_glyph(name: &str, icon: Option<PathBuf>, muted: Hsla) -> AnyElement 
 const LAUNCHER_SIZE: f32 = 36.;
 /// Space between launcher icons.
 const LAUNCHER_GAP: f32 = 4.;
-/// Space between the bottom bar's buttons and the launcher icons.
-const BOTTOM_BAR_GAP: f32 = 8.;
 const LAUNCHER_ICON: f32 = 26.;
-/// The bar at the bottom.
+/// Height of each toolbar.
 const TOOLBAR_HEIGHT: f32 = 48.;
 
 /// Tooltips show after this long (the UI kit's buttons wait half a second).
@@ -2544,15 +2615,6 @@ fn message_box(title: &str, text: &str) {
     unsafe {
         MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(title), MB_OK | MB_ICONINFORMATION);
     }
-}
-
-/// Wraps an element with a tooltip that shows after `TOOLTIP_DELAY`.
-fn quick_tooltip(id: &'static str, text: &'static str, child: impl IntoElement) -> Stateful<Div> {
-    div()
-        .id(id)
-        .child(child)
-        .tooltip(move |window, cx| Tooltip::new(text).build(window, cx))
-        .tooltip_show_delay(TOOLTIP_DELAY)
 }
 
 /// Width of a line of text_sm, medium-weight text.
@@ -2920,10 +2982,10 @@ impl MulchApp {
             })
             .clone();
         let size = window.viewport_size();
-        let bar_top = size.height - px(TOOLBAR_HEIGHT + 6.);
+        let below_controls = TITLE_BAR_HEIGHT + px(TOOLBAR_HEIGHT + 6.);
         let (anchor, position, content) = match popup {
             Popup::Add(panel) => {
-                (Anchor::BottomRight, point(size.width - px(GRID_MARGIN_X), bar_top), self.add_panel(panel, window, cx))
+                (Anchor::TopRight, point(panel.anchor_x, below_controls), self.add_panel(panel, window, cx))
             }
             Popup::Settings { startup_error } => {
                 let sidebar = StyleRefinement::default().bg(cx.theme().popover);
@@ -3062,18 +3124,24 @@ impl Render for MulchApp {
         let viewport = window.viewport_size();
         // Pinned games sit in a bar of their own above the library (always in
         // view); the library lays out the rest.
-        let groups = self.recency_groups();
-        let pinned_count = groups[0];
-        let layout = grid_layout(&[0, groups[1], groups[2], groups[3]], f32::from(viewport.width) - GRID_MARGIN_X * 2.);
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let visible: Vec<_> =
+            self.games.iter().filter(|game| query.is_empty() || game.name.to_lowercase().contains(&query)).collect();
+        let pinned_count = visible.iter().take_while(|game| self.is_pinned(game)).count();
+        let pinned = &visible[..pinned_count];
+        let across = columns(f32::from(viewport.width) - GRID_MARGIN_X * 2., TILE_WIDTH);
         let title_bar = self.title_bar(cx);
+        let top_bar = self.top_bar(viewport.width, cx);
         let bottom_bar = self.bottom_bar(cx);
-        // Rows built explicitly (rather than by wrapping) so each group starts a new row.
-        let mut tiles: Vec<AnyElement> =
-            self.games.iter().enumerate().map(|(ix, game)| self.tile(ix, game, &layout, window, cx)).collect();
-        let pinned_tiles: Vec<AnyElement> = tiles.drain(..pinned_count.min(tiles.len())).collect();
+        let mut tiles = visible.iter().enumerate().map(|(ix, game)| self.tile(ix, game, window, cx));
+        let pinned_tiles = tiles.by_ref().take(pinned_count).collect();
+        let mut rows = Vec::new();
+        while tiles.len() > 0 {
+            rows.push(h_flex().items_start().gap(px(GRID_GAP)).justify_start().children(tiles.by_ref().take(across)));
+        }
         // A game just pinned: bring it into view in the bar.
         if let Some(id) = self.scroll_to_pinned.take()
-            && let Some(ix) = self.games[..pinned_count.min(self.games.len())].iter().position(|g| g.id == id)
+            && let Some(ix) = pinned.iter().position(|g| g.id == id)
         {
             self.pinned_scroll.scroll_to_item(ix);
         }
@@ -3081,7 +3149,7 @@ impl Render for MulchApp {
         // top, it opens again. It collapses only if the library still
         // scrolls with the room that frees, or it would open again at once.
         let scrolled = f32::from(self.library_scroll.offset().y) < -0.5;
-        let expanded = expanded_bar_height(&layout);
+        let expanded = expanded_bar_height();
         if pinned_count == 0 || !scrolled {
             self.pins_collapsed = false;
         } else if !self.pins_collapsed {
@@ -3102,7 +3170,7 @@ impl Render for MulchApp {
             (cx.has_active_drag() && !self.dragging_shortcut).then(|| self.pinned_bar(pinned_tiles, cx))
         } else {
             let (content, shown) = if self.pins_collapsed {
-                (self.pinned_strip(pinned_count, layout.tile_width, window, cx), 1. - open)
+                (self.pinned_strip(pinned, TILE_WIDTH, window, cx), 1. - open)
             } else {
                 (self.pinned_bar(pinned_tiles, cx), open)
             };
@@ -3114,46 +3182,7 @@ impl Render for MulchApp {
                 .into_any_element();
             Some(bar)
         };
-        let mut sections = Vec::new();
-        // The lines between groups go across the whole window, out from the grid.
-        let window_width = f32::from(viewport.width);
-        let line_offset = GRID_MARGIN_X;
-        for (section_ix, section) in layout.sections.iter().enumerate() {
-            let mut rows = Vec::new();
-            for &size in &section.rows {
-                let rest = tiles.split_off(size.min(tiles.len()));
-                rows.push(
-                    h_flex()
-                        .items_start()
-                        .gap(px(GRID_GAP))
-                        .justify_start()
-                        .children(std::mem::replace(&mut tiles, rest)),
-                );
-            }
-            // Each row and heading is on the left. Between groups, a line with
-            // the same gap above and below the heading.
-            sections.push(
-                v_flex()
-                    .gap(px(GRID_GAP))
-                    // The lines and the headings move with the tiles.
-                    .when(section_ix > 0, |this| {
-                        let line = div().h(px(1.)).w(px(window_width)).ml(px(-line_offset)).bg(cx.theme().border);
-                        this.child(self.shifted(format!("line-{}", section.group), line))
-                    })
-                    .child(
-                        self.shifted(
-                            format!("heading-{}", section.group),
-                            v_flex()
-                                .h(px(HEADING_HEIGHT))
-                                .justify_center()
-                                .items_start()
-                                .child(div().text_xl().font_bold().child(GROUP_NAMES[section.group])),
-                        ),
-                    )
-                    .children(rows),
-            );
-        }
-        let empty = !self.scanning && self.games.is_empty();
+        let empty = !self.scanning && visible.is_empty();
 
         let popup = self.popup(window, cx);
 
@@ -3162,6 +3191,7 @@ impl Render for MulchApp {
             .size_full()
             .children(popup)
             .child(title_bar)
+            .child(top_bar)
             .children(pinned_bar)
             .child(
                 div()
@@ -3177,7 +3207,6 @@ impl Render for MulchApp {
                     .pt(px(GRID_PADDING))
                     .pb(px(GRID_PADDING))
                     .px(px(GRID_MARGIN_X))
-                    // Played in the last week, then the last month, then the rest.
                     // The grid is on the left (with equal margins at the window's
                     // snapped widths).
                     .flex()
@@ -3190,21 +3219,22 @@ impl Render for MulchApp {
                                 .items_center()
                                 .justify_center()
                                 .gap_2()
-                                .child(div().text_lg().child("No games found yet"))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("Install a game with any launcher, or use Add game manually."),
-                                ),
+                                .child(div().text_lg().child(if query.is_empty() {
+                                    "No games found yet"
+                                } else {
+                                    "No matching games"
+                                }))
+                                .child(div().text_sm().text_color(cx.theme().muted_foreground).child(
+                                    if query.is_empty() {
+                                        "Install a game with any launcher, or use Add game manually."
+                                    } else {
+                                        "Try another title or clear the search."
+                                    },
+                                )),
                         )
                     })
                     .child(
-                        v_flex()
-                            .flex_shrink_0()
-                            .w(px(grid_width(layout.columns, layout.tile_width)))
-                            .gap(px(GRID_GAP))
-                            .children(sections),
+                        v_flex().flex_shrink_0().w(px(grid_width(across, TILE_WIDTH))).gap(px(GRID_GAP)).children(rows),
                     ),
             )
             .child(bottom_bar)

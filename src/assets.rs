@@ -13,6 +13,7 @@ const OWN: &[(&str, &[u8])] = &[
     ("mulch/play-filled.svg", include_bytes!("../assets/icons/play-filled.svg")),
     ("mulch/folder-open.svg", include_bytes!("../assets/icons/folder-open.svg")),
     ("mulch/pin.svg", include_bytes!("../assets/icons/pin.svg")),
+    ("mulch/sort.svg", include_bytes!("../assets/icons/sort.svg")),
     ("mulch/settings.svg", include_bytes!("../assets/icons/settings.svg")),
     ("mulch/download.svg", include_bytes!("../assets/icons/download.svg")),
     ("mulch/clock.svg", include_bytes!("../assets/icons/clock.svg")),

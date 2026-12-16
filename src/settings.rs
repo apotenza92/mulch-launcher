@@ -14,9 +14,21 @@ pub enum ThemeChoice {
     Dark,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GameSort {
+    #[default]
+    LastPlayed,
+    Name,
+    NameDescending,
+    Largest,
+    Smallest,
+    Launcher,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub game_sort: GameSort,
     pub theme: ThemeChoice,
     pub toolbar: crate::toolbar::Toolbar,
     /// A new user's library still needs the programs that look like games
