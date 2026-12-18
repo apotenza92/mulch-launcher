@@ -143,9 +143,21 @@ pub fn measure(dir: &Path) -> Option<u64> {
     (total > 0).then_some(total)
 }
 
+pub fn pill_label(install_dir: Option<&Path>, bytes: u64) -> String {
+    use std::path::{Component, Prefix};
+
+    let size = format(bytes);
+    if let Some(Component::Prefix(prefix)) = install_dir.and_then(|dir| dir.components().next())
+        && let Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) = prefix.kind()
+    {
+        return format!("{}: {size}", char::from(letter));
+    }
+    size
+}
+
 /// A size as Windows shows it (1 KB = 1024 bytes): "812 KB", "4.2 GB",
 /// "128 GB". One decimal below 100, and never "1010 MB" (that's "1 GB").
-pub fn format(bytes: u64) -> String {
+fn format(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
     let mut value = (bytes as f64 / 1024.).max(1.);
     let mut unit = 0;
@@ -160,6 +172,16 @@ pub fn format(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn pill_shows_the_install_drive_when_available() {
+        let bytes = 50 * 1024_u64.pow(3);
+        assert_eq!(pill_label(Some(Path::new(r"c:\Games")), bytes), "C: 50 GB");
+        assert_eq!(pill_label(Some(Path::new(r"\\?\D:\Games")), bytes), "D: 50 GB");
+        assert_eq!(pill_label(Some(Path::new(r"\\server\Games")), bytes), "50 GB");
+        assert_eq!(pill_label(None, bytes), "50 GB");
+    }
 
     #[test]
     fn formats_readably() {

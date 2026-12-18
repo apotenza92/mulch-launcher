@@ -1,6 +1,10 @@
 # Microsoft Store listing: MulchLauncher
 
-Text to paste into Partner Center. Language: English (United States).
+Language: English (United States).
+
+## Release notes (0.3.6)
+
+See which drive each game is installed on alongside its size. Hover over a game or sort by disk space to compare your library at a glance.
 
 ## Product name
 
@@ -12,13 +16,11 @@ One launcher for all your games.
 
 ## Description
 
-Certification needs a real description (policy 10.1.4.3: "a few words or just the app title is not sufficient").
-
 MulchLauncher shows all the PC games you have installed in one window, whichever launcher installed them, so you can find and start any of them from one place.
 
 - It finds games installed by Steam, Epic Games, Ubisoft Connect, GOG, the Xbox app, Battle.net, Rockstar Games and the EA app automatically. There's nothing to set up.
 - Each game starts through its own launcher, so sign-ins, updates, cloud saves and overlays work as usual.
-- Games are grouped by when you last played them, most recent first.
+- Search your library, pin favourites and sort by last played, name, launcher or disk space.
 - Every game shows its cover art, and a button opens its page in its own launcher.
 - Add any other game by choosing its program.
 - Light and dark themes, following Windows or your choice.
@@ -99,10 +101,10 @@ Current files:
 
 | File | Size | Qualifies |
 | --- | --- | --- |
-| packaging/store/listing/library-light.png | 1600 x 1200 | Yes |
-| packaging/store/listing/library-dark.png | 1600 x 1200 | Yes |
+| packaging/store/listing/library-light.png | 768 x 1369 | Yes |
+| packaging/store/listing/library-dark.png | 768 x 1369 | Yes |
 
-Captured from version 0.1.9 in light and dark mode with a game hovered, then framed on the built-in Windows 11 wallpaper. The app pixels are preserved at their captured size; other applications are excluded.
+Captured from 0.3.6 with pinned games in light mode and sorting by disk space in dark mode.
 
 Suggested set (with captions):
 

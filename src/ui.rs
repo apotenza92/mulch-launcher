@@ -1362,7 +1362,7 @@ impl MulchApp {
                 .right_0()
                 .top(px(PIN_INSET))
                 .justify_center()
-                .child(size_pill(sizes::format(bytes), dark))
+                .child(size_pill(sizes::pill_label(game.install_dir.as_deref(), bytes), dark))
         })
     }
 
