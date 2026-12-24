@@ -40,6 +40,16 @@ impl Sizes {
         self.bytes.get(game_id).copied()
     }
 
+    /// Stable so equal sizes retain title order. Unknown drives and sizes come last.
+    pub fn sort_by_drive(&self, games: &mut [Game], largest_first: bool) {
+        games.sort_by_cached_key(|game| {
+            let disk = drive(game);
+            let bytes = self.get(&game.id);
+            let rank = bytes.map(|n| if largest_first { u64::MAX - n } else { n });
+            (disk.is_none(), disk, rank.is_none(), rank)
+        });
+    }
+
     pub fn set(&mut self, game_id: &str, bytes: Option<u64>) {
         match bytes {
             Some(bytes) => self.bytes.insert(game_id.to_string(), bytes),
@@ -143,16 +153,27 @@ pub fn measure(dir: &Path) -> Option<u64> {
     (total > 0).then_some(total)
 }
 
-pub fn pill_label(install_dir: Option<&Path>, bytes: u64) -> String {
+pub fn drive(game: &Game) -> Option<char> {
+    drive_letter(game.install_dir.as_deref())
+}
+
+fn drive_letter(install_dir: Option<&Path>) -> Option<char> {
     use std::path::{Component, Prefix};
 
-    let size = format(bytes);
     if let Some(Component::Prefix(prefix)) = install_dir.and_then(|dir| dir.components().next())
         && let Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) = prefix.kind()
     {
-        return format!("{}: {size}", char::from(letter));
+        return Some(char::from(letter).to_ascii_uppercase());
     }
-    size
+    None
+}
+
+pub fn pill_label(install_dir: Option<&Path>, bytes: u64) -> String {
+    let size = format(bytes);
+    match drive_letter(install_dir) {
+        Some(letter) => format!("{letter}: {size}"),
+        None => size,
+    }
 }
 
 /// A size as Windows shows it (1 KB = 1024 bytes): "812 KB", "4.2 GB",
@@ -181,6 +202,26 @@ mod tests {
         assert_eq!(pill_label(Some(Path::new(r"\\?\D:\Games")), bytes), "D: 50 GB");
         assert_eq!(pill_label(Some(Path::new(r"\\server\Games")), bytes), "50 GB");
         assert_eq!(pill_label(None, bytes), "50 GB");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn size_order_is_per_drive_with_unknowns_last() {
+        let mut sizes = Sizes::default();
+        let mut games = vec![
+            manual("a", Path::new(r"D:\A")),
+            manual("b", Path::new(r"c:\B")),
+            manual("c", Path::new(r"\\?\C:\C")),
+            manual("d", Path::new(r"C:\D")),
+            manual("e", Path::new(r"\\server\share\E")),
+        ];
+        for (id, bytes) in [("a", 90), ("b", 10), ("c", 50), ("e", 100)] {
+            sizes.set(id, Some(bytes));
+        }
+        sizes.sort_by_drive(&mut games, true);
+        assert_eq!(games.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["c", "b", "d", "a", "e"]);
+        sizes.sort_by_drive(&mut games, false);
+        assert_eq!(games.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["b", "c", "d", "a", "e"]);
     }
 
     #[test]

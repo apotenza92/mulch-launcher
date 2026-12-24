@@ -125,8 +125,8 @@ struct MulchApp {
     history: History,
     /// How much disk each game takes, shown on hover.
     sizes: Sizes,
-    /// Games whose size was measured this run (sizes change with updates).
-    measured: HashSet<String>,
+    /// The install path measured for each game this run.
+    measured: HashMap<String, Option<PathBuf>>,
     /// Sizes are being measured in the background.
     measuring: bool,
     /// The theme the user chose (light, dark or following Windows), remembered.
@@ -184,13 +184,6 @@ struct MulchApp {
 
 /// How often to re-check the installed games while the window is active.
 const LIBRARY_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// What identifies the library: each game's id and name, in order.
-fn library_signature(games: &[Game]) -> Vec<(String, String)> {
-    let mut ids: Vec<(String, String)> = games.iter().map(|g| (g.id.clone(), g.name.clone())).collect();
-    ids.sort();
-    ids
-}
 
 /// How often to look for running games (to record them as played).
 const PLAY_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
@@ -268,7 +261,7 @@ impl MulchApp {
             action_pressed: None,
             history: History::load(),
             sizes: Sizes::load(),
-            measured: HashSet::new(),
+            measured: HashMap::new(),
             measuring: false,
             // Coming back to the window (e.g. after playing): re-sort so the
             // game just played is first.
@@ -349,14 +342,14 @@ impl MulchApp {
             let found = cx
                 .background_spawn(async move {
                     let started = std::time::Instant::now();
-                    let found = library_signature(&scan::scan_all(&[]).games);
+                    let found = scan::library_signature(&scan::scan_all(&[]).games);
                     mulch_launcher::trace::mark(&format!("library check {:?}", started.elapsed()));
                     found
                 })
                 .await;
             this.update(cx, |app, cx| {
                 app.checking = false;
-                if found != library_signature(&app.games) {
+                if found != scan::library_signature(&app.games) {
                     app.rescan(cx);
                 }
             })
@@ -405,11 +398,9 @@ impl MulchApp {
             order => {
                 self.games.sort_by_cached_key(|g| g.name.to_lowercase());
                 match order {
-                    GameSort::Largest => self.games.sort_by_key(|g| Reverse(self.sizes.get(&g.id))),
-                    GameSort::Smallest => self.games.sort_by_key(|g| {
-                        let size = self.sizes.get(&g.id);
-                        (size.is_none(), size)
-                    }),
+                    GameSort::Largest | GameSort::Smallest => {
+                        self.sizes.sort_by_drive(&mut self.games, order == GameSort::Largest);
+                    }
                     GameSort::Launcher => self.games.sort_by_key(|g| g.platform.label()),
                     _ => {}
                 }
@@ -1022,14 +1013,18 @@ impl MulchApp {
                 let next = this.update(cx, |app, _| {
                     app.games
                         .iter()
-                        .find(|g| !app.measured.contains(&g.id))
-                        .map(|g| (g.id.clone(), sizes::folder(g, &app.games)))
+                        .find(|g| app.measured.get(&g.id) != Some(&g.install_dir))
+                        .map(|g| (g.id.clone(), g.install_dir.clone(), sizes::folder(g, &app.games)))
                 });
                 let Ok(next) = next else { return };
-                let Some((id, folder)) = next else { break };
+                let Some((id, install_dir, folder)) = next else { break };
                 let bytes = cx.background_spawn(async move { folder.as_deref().and_then(sizes::measure) }).await;
                 let updated = this.update(cx, |app, cx| {
-                    app.measured.insert(id.clone());
+                    // A move during measurement invalidates the old result.
+                    if !app.games.iter().any(|g| g.id == id && g.install_dir == install_dir) {
+                        return;
+                    }
+                    app.measured.insert(id.clone(), install_dir);
                     if app.sizes.get(&id) != bytes {
                         app.sizes.set(&id, bytes);
                         cx.notify();
@@ -3133,11 +3128,20 @@ impl Render for MulchApp {
         let title_bar = self.title_bar(cx);
         let top_bar = self.top_bar(viewport.width, cx);
         let bottom_bar = self.bottom_bar(cx);
+        let by_drive = matches!(self.settings.game_sort, GameSort::Largest | GameSort::Smallest);
         let mut tiles = visible.iter().enumerate().map(|(ix, game)| self.tile(ix, game, window, cx));
         let pinned_tiles = tiles.by_ref().take(pinned_count).collect();
         let mut rows = Vec::new();
-        while tiles.len() > 0 {
-            rows.push(h_flex().items_start().gap(px(GRID_GAP)).justify_start().children(tiles.by_ref().take(across)));
+        for group in visible[pinned_count..].chunk_by(|a, b| !by_drive || sizes::drive(a) == sizes::drive(b)) {
+            if by_drive {
+                let label = sizes::drive(group[0]).map_or_else(|| "Other locations".to_owned(), |d| format!("{d}:"));
+                rows.push(h_flex().child(div().text_xl().font_bold().child(label)));
+            }
+            for row in group.chunks(across) {
+                rows.push(
+                    h_flex().items_start().gap(px(GRID_GAP)).justify_start().children(tiles.by_ref().take(row.len())),
+                );
+            }
         }
         // A game just pinned: bring it into view in the bar.
         if let Some(id) = self.scroll_to_pinned.take()

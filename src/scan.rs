@@ -34,6 +34,13 @@ pub struct ScanResult {
     pub total: Duration,
 }
 
+/// Independent of display order. A move keeps the same game id and title.
+pub fn library_signature(games: &[Game]) -> Vec<(String, String, Option<PathBuf>)> {
+    let mut entries: Vec<_> = games.iter().map(|g| (g.id.clone(), g.name.clone(), g.install_dir.clone())).collect();
+    entries.sort();
+    entries
+}
+
 pub fn prepare_artwork_refresh(games: &mut [Game], previous: &[Game], initial: bool) -> Vec<Game> {
     let previous: HashMap<&str, &Game> = previous.iter().map(|game| (game.id.as_str(), game)).collect();
     let mut wanted = Vec::new();
@@ -227,6 +234,16 @@ mod tests {
         );
         game.last_played = last_played;
         game
+    }
+
+    #[test]
+    fn moving_a_game_changes_the_library_but_sorting_does_not() {
+        let mut games = vec![game(Platform::Steam, "A", r"C:\A", None), game(Platform::Steam, "B", r"D:\B", None)];
+        let before = library_signature(&games);
+        games.reverse();
+        assert_eq!(before, library_signature(&games));
+        games[1].install_dir = Some(r"D:\A".into());
+        assert_ne!(before, library_signature(&games));
     }
 
     #[test]

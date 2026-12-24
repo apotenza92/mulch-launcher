@@ -2,9 +2,9 @@
 
 Language: English (United States).
 
-## Release notes (0.3.6)
+## Release notes (0.3.7)
 
-See which drive each game is installed on alongside its size. Hover over a game or sort by disk space to compare your library at a glance.
+Sort by size to group games by drive, with the largest or smallest games first on each drive. When you move a game, MulchLauncher updates its drive letter and size automatically without a restart.
 
 ## Product name
 
@@ -20,7 +20,7 @@ MulchLauncher shows all the PC games you have installed in one window, whichever
 
 - It finds games installed by Steam, Epic Games, Ubisoft Connect, GOG, the Xbox app, Battle.net, Rockstar Games and the EA app automatically. There's nothing to set up.
 - Each game starts through its own launcher, so sign-ins, updates, cloud saves and overlays work as usual.
-- Search your library, pin favourites and sort by last played, name, launcher or disk space.
+- Search your library, pin favourites and sort by last played, name, launcher or disk space. Sorting by size groups games by drive.
 - Every game shows its cover art, and a button opens its page in its own launcher.
 - Add any other game by choosing its program.
 - Light and dark themes, following Windows or your choice.
@@ -101,10 +101,10 @@ Current files:
 
 | File | Size | Qualifies |
 | --- | --- | --- |
-| packaging/store/listing/library-light.png | 768 x 1369 | Yes |
-| packaging/store/listing/library-dark.png | 768 x 1369 | Yes |
+| packaging/store/listing/library-light.png | 1368 x 784 | Yes |
+| packaging/store/listing/library-dark.png | 816 x 1369 | Yes |
 
-Captured from 0.3.6 with pinned games in light mode and sorting by disk space in dark mode.
+Captured from 0.3.7 with games sorted by title in light mode and grouped by drive in dark mode.
 
 Suggested set (with captions):
 
