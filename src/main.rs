@@ -51,12 +51,12 @@ fn main() {
             install::adopt_legacy_data(&data, false);
         }
     }
-    // One copy at a time: starting it again shows the copy in the tray.
+    // One copy at a time: starting it again focuses the existing window.
     if !background::claim_single_instance() {
         return;
     }
     mulch_launcher::trace::mark("main done");
-    ui::run(background::started_by_windows());
+    ui::run();
 }
 
 /// Writes each panic (its message, place and thread) to `crash.log` in the

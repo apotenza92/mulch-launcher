@@ -33,14 +33,13 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use crate::background::{self, Tray, TrayCommand};
+use crate::background;
 
 const APP_NAME: &str = "MulchLauncher";
 /// MulchLauncher's page in the Microsoft Store app.
 const STORE_PAGE: &str = "ms-windows-store://pdp/?ProductId=9N541CCDWDQH";
 
-/// `hidden`: Windows started it, so it starts in the tray.
-pub fn run(hidden: bool) {
+pub fn run() {
     mulch_launcher::trace::mark("creating app");
     let app = gpui_kit::application();
     mulch_launcher::trace::mark("app created");
@@ -61,8 +60,6 @@ pub fn run(hidden: bool) {
             window_bounds: Some(initial_window_bounds(settings.window, cx)),
             window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
             app_id: Some(APP_NAME.into()),
-            show: !hidden,
-            focus: !hidden,
             ..Default::default()
         };
         mulch_launcher::trace::mark("opening window");
@@ -133,8 +130,7 @@ struct MulchApp {
     settings: Settings,
     /// Whether MulchLauncher starts with Windows (asked once, then kept here).
     starts_with_windows: bool,
-    /// The tray icon, which keeps the app running with its window closed.
-    tray: Option<Tray>,
+    keeping_awake: bool,
     /// Where each pinned game is with its updates.
     update_status: HashMap<String, Status>,
     /// Keeps pinned games up to date (used off the UI thread).
@@ -158,9 +154,7 @@ struct MulchApp {
     move_left: f32,
     /// How many frames the window drew.
     frame: u64,
-    /// The tiles' entrance: its number (a new one each time the window
-    /// opens) and when it started.
-    entrance: (u32, std::time::Instant),
+    entrance: std::time::Instant,
     /// The poster button under the mouse, and the poster button pressed.
     hovered_button: Option<String>,
     pressed_button: Option<String>,
@@ -213,7 +207,7 @@ impl MulchApp {
             popup_focus: None,
             settings: Settings::load(),
             starts_with_windows: background::start_with_windows(),
-            tray: Tray::new(),
+            keeping_awake: false,
             update_status: HashMap::new(),
             updater: Arc::default(),
             checking_updates: false,
@@ -224,7 +218,7 @@ impl MulchApp {
             flight: None,
             move_left: 0.,
             frame: 0,
-            entrance: (0, std::time::Instant::now()),
+            entrance: std::time::Instant::now(),
             hovered_button: None,
             pressed_button: None,
             pinned_scroll: ScrollHandle::new(),
@@ -287,17 +281,6 @@ impl MulchApp {
         app.load_shortcut_icons(cx);
         app.opened_place = window_place(window);
         app.apply_theme(window, cx);
-        background::set_keep_awake(!app.settings.allow_sleep);
-        // Closing the window keeps the app in the tray, so pinned games keep
-        // updating. Quit from the tray icon.
-        if let Some(tray) = &app.tray {
-            tray.set_start_with_windows(background::start_with_windows());
-            let hwnd = app.hwnd;
-            window.on_window_should_close(cx, move |_, _| {
-                hide_window(hwnd);
-                false
-            });
-        }
         // Last time's library, posters and all, on the very first frame; the
         // scan that follows brings it up to date.
         if let Some(games) = load_library() {
@@ -310,7 +293,7 @@ impl MulchApp {
         app.rescan(cx);
         app.watch_for_running_games(cx);
         app.watch_for_library_changes(cx);
-        app.watch_tray(cx);
+        app.watch_activation(cx);
         app.keep_pinned_games_updated(cx);
         mulch_launcher::trace::mark("app new done");
         app
@@ -414,6 +397,17 @@ impl MulchApp {
         self.settings.pinned.contains(&game.id)
     }
 
+    fn sync_sleep_request(&mut self) {
+        let wanted = self.settings.keep_awake(self.games.iter().map(|g| &g.id));
+        if wanted != self.keeping_awake {
+            if background::set_keep_awake(wanted) {
+                self.keeping_awake = wanted;
+            } else {
+                mulch_launcher::trace::mark("Windows rejected sleep request change");
+            }
+        }
+    }
+
     /// A row of pinned games, or a temporary drop target during the first drag.
     fn pinned_bar(&self, tiles: Vec<AnyElement>, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
@@ -425,7 +419,14 @@ impl MulchApp {
             .justify_center()
             .items_start()
             .child(div().text_xl().font_bold().child("Pinned"))
-            .child(div().h(px(PINNED_NOTE_HEIGHT)).text_sm().whitespace_nowrap().text_color(muted).child(PINNED_NOTE));
+            .child(
+                div()
+                    .h(px(PINNED_NOTE_HEIGHT))
+                    .text_sm()
+                    .whitespace_nowrap()
+                    .text_color(muted)
+                    .child("Pin games for priority updates and to keep your PC awake."),
+            );
         let body = if empty {
             div().text_sm().text_color(muted).child("Drop here to pin").into_any_element()
         } else {
@@ -695,36 +696,25 @@ impl MulchApp {
             self.just_pinned.insert(game.id.clone(), origin);
         }
         self.settings.save();
+        self.sync_sleep_request();
         self.sort_games();
         self.check_updates(cx);
         cx.notify();
     }
 
-    /// Answers the tray icon, and another copy of the app asking this one to show itself.
-    fn watch_tray(&self, cx: &mut Context<Self>) {
+    /// Restore a minimized window when the user launches a second copy.
+    fn watch_activation(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(TRAY_POLL_INTERVAL).await;
-                let alive = this.update(cx, |app, cx| {
-                    let mut commands = app.tray.as_ref().map(Tray::poll).unwrap_or_default();
-                    if background::show_requested() {
-                        commands.push(TrayCommand::Show);
-                    }
-                    for command in commands {
-                        match command {
-                            TrayCommand::Show => {
-                                // The window opens again: the tiles come in again.
-                                if show_window(app.hwnd) {
-                                    app.entrance = (app.entrance.0 + 1, std::time::Instant::now());
-                                    cx.notify();
-                                }
-                            }
-                            TrayCommand::Quit => cx.quit(),
-                            TrayCommand::ToggleStartWithWindows => app.toggle_start_with_windows(),
+                cx.background_executor().timer(ACTIVATION_INTERVAL).await;
+                if this
+                    .update(cx, |app, _| {
+                        if background::show_requested() {
+                            show_window(app.hwnd);
                         }
-                    }
-                });
-                if alive.is_err() {
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -732,22 +722,17 @@ impl MulchApp {
         .detach();
     }
 
-    fn toggle_start_with_windows(&mut self) {
-        self.set_start_with_windows(!background::start_with_windows());
-    }
-
     fn set_start_with_windows(&mut self, wanted: bool) {
         let result = background::set_start_with_windows(wanted);
         self.starts_with_windows = background::start_with_windows();
-        if let Some(tray) = &self.tray {
-            tray.set_start_with_windows(self.starts_with_windows);
-        }
         if let Some(Popup::Settings { startup_error }) = self.popups.front_mut() {
             *startup_error = result.err().map(|why| format!("Couldn't change Start with Windows: {why}"));
-        } else if let Err(why) = result {
-            show_window(self.hwnd);
-            message_box("Couldn't change Start with Windows", &why);
         }
+    }
+
+    fn apply_updates(&mut self, statuses: HashMap<String, Status>) {
+        self.update_status = statuses.into_iter().filter(|(id, _)| self.settings.pinned.contains(id)).collect();
+        self.sync_sleep_request();
     }
 
     /// Every minute (and at once when a game is pinned or unpinned), makes
@@ -794,14 +779,11 @@ impl MulchApp {
             this.update(cx, |app, cx| {
                 app.checking_updates = false;
                 // Only games still pinned.
-                app.update_status = statuses.into_iter().filter(|(id, _)| app.settings.pinned.contains(id)).collect();
+                app.apply_updates(statuses);
                 for (id, status) in &app.update_status {
                     mulch_launcher::trace::mark(&format!("status {id}: {}", status.label()));
                 }
                 app.ask_to_restart_launchers();
-                if let Some(tray) = &app.tray {
-                    tray.set_tooltip(&app.tray_tooltip());
-                }
                 if std::mem::take(&mut app.recheck_updates) {
                     app.check_updates(cx);
                 }
@@ -859,11 +841,7 @@ impl MulchApp {
             this.update(cx, |app, cx| {
                 match result {
                     Ok(statuses) => {
-                        app.update_status =
-                            statuses.into_iter().filter(|(id, _)| app.settings.pinned.contains(id)).collect();
-                        if let Some(tray) = &app.tray {
-                            tray.set_tooltip(&app.tray_tooltip());
-                        }
+                        app.apply_updates(statuses);
                     }
                     Err(why) => {
                         app.check_updates(cx);
@@ -876,18 +854,6 @@ impl MulchApp {
             .ok();
         })
         .detach();
-    }
-
-    /// The tray icon's tooltip: the app's name and any pinned game updating.
-    fn tray_tooltip(&self) -> String {
-        let mut text = APP_NAME.to_string();
-        for game in self.games.iter().filter(|g| self.is_pinned(g)) {
-            if let Some(status) = self.update_status.get(&game.id).filter(|s| s.is_busy()) {
-                text.push_str(&format!("\n{}: {}", game.name, status.short()));
-            }
-        }
-        // Windows cuts tray tooltips at 127 characters.
-        text.chars().take(127).collect()
     }
 
     /// Refresh play history before applying the selected order.
@@ -971,6 +937,7 @@ impl MulchApp {
             }
         }
         self.games = result.games;
+        self.sync_sleep_request();
         self.measure_sizes(cx);
         // So Show in Xbox app opens at once when clicked.
         launch::look_up_xbox_pages(
@@ -1291,6 +1258,11 @@ impl MulchApp {
                 Platform::Manual => "Pin to the top\nYou'll still need to update this game yourself.".to_string(),
                 platform => format!("Pin for priority updates\nMulchLauncher keeps {} running\nin the background to update this game.", launcher_name(platform)),
             },
+        };
+        let pin_tip = if !pinned {
+            format!("{pin_tip}\nPinning keeps your PC awake while\nMulchLauncher is open or minimized.")
+        } else {
+            format!("{pin_tip}\nUnpin all games or close MulchLauncher\nto allow automatic sleep.")
         };
         let pin = glass_slot(PIN_BUTTON, with_tooltip(pin, pin_tip)).absolute().top(px(PIN_INSET)).right(px(PIN_INSET));
 
@@ -2064,7 +2036,7 @@ impl MulchApp {
     /// None after the entrance. Only the first tiles wait in turn, so the
     /// entrance stays short.
     fn entrance_progress(&self, ix: usize, game: &Game, window: &mut Window, cx: &mut Context<Self>) -> Option<f32> {
-        let (number, started) = self.entrance;
+        let started = self.entrance;
         let tokens = cx.theme().motion_tokens();
         let stagger = Stagger::new(tokens.duration_fast / 4, StaggerOrigin::First);
         let count = self.games.len().min(ENTRANCE_STAGGERED);
@@ -2075,7 +2047,7 @@ impl MulchApp {
         let transition = Transition::new(tokens.duration_slow)
             .easing(tokens.easing_enter.clone())
             .delay(stagger.delay(ix.min(count), count));
-        let id = ElementId::Name(format!("enter-{number}-{}", game.id).into());
+        let id = ElementId::Name(format!("enter-{}", game.id).into());
         Some(Presence::new(id, true).transition(transition).sample(window, cx).progress)
     }
 
@@ -2400,8 +2372,6 @@ fn marquee_offset(t: f32) -> f32 {
 }
 /// The height of the note under the "Pinned" heading.
 const PINNED_NOTE_HEIGHT: f32 = 20.;
-/// Under the "Pinned" heading: what pinning does.
-const PINNED_NOTE: &str = "MulchLauncher prioritises updates for these games";
 
 /// How much of a tile's width an icon (rather than cover art) takes up.
 const ICON_SHARE: f32 = 0.6;
@@ -2564,8 +2534,8 @@ const TOOLBAR_HEIGHT: f32 = 48.;
 /// Tooltips show after this long (the UI kit's buttons wait half a second).
 const TOOLTIP_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 
-/// How often to look for clicks on the tray icon.
-const TRAY_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+/// How often to check for another launch.
+const ACTIVATION_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// The window's native handle.
 fn native_window(window: &Window) -> Option<isize> {
@@ -2575,40 +2545,17 @@ fn native_window(window: &Window) -> Option<isize> {
     }
 }
 
-/// Hides the window (the app keeps running in the tray).
-fn hide_window(hwnd: Option<isize>) {
+/// Bring the existing window to the front.
+fn show_window(hwnd: Option<isize>) {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
-    if let Some(hwnd) = hwnd {
-        unsafe {
-            let _ = ShowWindow(HWND(hwnd as _), SW_HIDE);
-        }
-    }
-}
-
-/// Shows the window again (as it was, if it was minimised) and brings it to
-/// the front. True if the window was hidden.
-fn show_window(hwnd: Option<isize>) -> bool {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
-    };
-    let Some(hwnd) = hwnd else { return false };
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow};
+    let Some(hwnd) = hwnd else { return };
     let hwnd = HWND(hwnd as _);
     unsafe {
-        let hidden = !IsWindowVisible(hwnd).as_bool();
-        let _ = ShowWindow(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
         let _ = SetForegroundWindow(hwnd);
-        hidden
-    }
-}
-
-/// A plain Windows message box (for when the window may be hidden).
-fn message_box(title: &str, text: &str) {
-    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
-    use windows::core::HSTRING;
-    unsafe {
-        MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(title), MB_OK | MB_ICONINFORMATION);
     }
 }
 
@@ -2871,25 +2818,7 @@ fn settings_pages(app: WeakEntity<MulchApp>, startup_error: Option<&str>) -> Vec
         )
         .mx(px(FOCUS_RING_SPACE)),
     )
-    .description(startup_error.unwrap_or("Keeps pinned games up to date from the tray after you sign in").to_owned());
-    let (d, e) = (app.clone(), app.clone());
-    let awake = SettingItem::new(
-        "Keep the PC awake",
-        SettingField::switch(
-            move |cx| read(&d, cx, |app| !app.settings.allow_sleep),
-            move |on, cx| {
-                e.update(cx, |app, cx| {
-                    app.settings.allow_sleep = !on;
-                    app.settings.save();
-                    background::set_keep_awake(on);
-                    cx.notify();
-                })
-                .ok();
-            },
-        )
-        .mx(px(FOCUS_RING_SPACE)),
-    )
-    .description("The PC stays awake so pinned games keep updating, but the screen can still turn off");
+    .description(startup_error.unwrap_or("Open MulchLauncher when you sign in").to_owned());
     let apps = toolbar::page(app.clone());
     let theme = SettingItem::new(
         "Theme",
@@ -2933,7 +2862,7 @@ fn settings_pages(app: WeakEntity<MulchApp>, startup_error: Option<&str>) -> Vec
     )
     .description(format!("MulchLauncher {}", env!("CARGO_PKG_VERSION")));
     vec![
-        SettingPage::new("General").group(SettingGroup::new().item(start).item(awake).item(version)),
+        SettingPage::new("General").group(SettingGroup::new().item(start).item(version)),
         SettingPage::new("Appearance").group(SettingGroup::new().item(theme)),
         apps,
     ]

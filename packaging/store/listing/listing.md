@@ -2,9 +2,11 @@
 
 Language: English (United States).
 
-## Release notes (0.3.7)
+## Release notes (0.3.8)
 
-Sort by size to group games by drive, with the largest or smallest games first on each drive. When you move a game, MulchLauncher updates its drive letter and size automatically without a restart.
+Sort by size to group games by drive. When you move a game, its drive letter and size update automatically.
+
+Closing the window now quits MulchLauncher so the Microsoft Store can install updates. Minimize it to keep checking for game updates. Pinning an installed game keeps your PC awake while MulchLauncher is running, even between downloads. This replaces the sleep setting. Unpin all games or close MulchLauncher to allow automatic sleep again.
 
 ## Product name
 
@@ -21,6 +23,7 @@ MulchLauncher shows all the PC games you have installed in one window, whichever
 - It finds games installed by Steam, Epic Games, Ubisoft Connect, GOG, the Xbox app, Battle.net, Rockstar Games and the EA app automatically. There's nothing to set up.
 - Each game starts through its own launcher, so sign-ins, updates, cloud saves and overlays work as usual.
 - Search your library, pin favourites and sort by last played, name, launcher or disk space. Sorting by size groups games by drive.
+- Pinned games get priority updates where supported. With any installed game pinned, MulchLauncher prevents automatic sleep while open or minimized. Close the window or unpin all games to allow sleep again.
 - Every game shows its cover art, and a button opens its page in its own launcher.
 - Add any other game by choosing its program.
 - Light and dark themes, following Windows or your choice.
@@ -101,10 +104,10 @@ Current files:
 
 | File | Size | Qualifies |
 | --- | --- | --- |
-| packaging/store/listing/library-light.png | 1368 x 784 | Yes |
+| packaging/store/listing/library-light.png | 816 x 1369 | Yes |
 | packaging/store/listing/library-dark.png | 816 x 1369 | Yes |
 
-Captured from 0.3.7 with games sorted by title in light mode and grouped by drive in dark mode.
+Captured from 0.3.8 with the Pinned section in light mode and games grouped by drive in dark mode.
 
 Suggested set (with captions):
 

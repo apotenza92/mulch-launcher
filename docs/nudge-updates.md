@@ -3,7 +3,7 @@
 ## Done: pinned games (local)
 
 - Pin a game from the pin button on its poster. Pinned games show first.
-- While MulchLauncher runs (also in the tray), `src/updates.rs` checks each
+- While MulchLauncher runs, `src/updates.rs` checks each
   pinned game every minute. The pin button's tooltip shows the status. The
   tile shows a pill when an update runs or waits.
 - Rules for changes to launcher settings:
@@ -113,8 +113,11 @@
   It restarts an item only when it is ready to download, never one that
   the user, a metered network or a low battery paused. If the Store answers
   "access denied", MulchLauncher stops asking until it restarts.
-- Closing the window keeps the app in the tray. The tray menu has "Start with
-  Windows" (a Store startup task, off by default).
+- Closing the window exits MulchLauncher. Minimize it to keep checking for updates.
+  Start with Windows opens the window at sign-in and is off by default.
+- Pinning an installed game prevents automatic sleep while MulchLauncher is
+  open or minimized, even between updates. The screen can turn off. Unpin
+  the last installed game or close MulchLauncher to allow sleep again.
 
 ## Tested and rejected: pressing "Update" with UI Automation
 

@@ -31,8 +31,7 @@
         <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />
       </uap:VisualElements>
       <Extensions>
-        <!-- "Start with Windows", off until the user turns it on (in the tray
-             menu). It starts in the tray, to keep pinned games up to date. -->
+        <!-- Optional sign-in launch opens the regular app window. -->
         <desktop:Extension Category="windows.startupTask" Executable="MulchLauncher.exe" EntryPoint="Windows.FullTrustApplication">
           <desktop:StartupTask TaskId="MulchLauncherStartup" Enabled="false" DisplayName="MulchLauncher" />
         </desktop:Extension>

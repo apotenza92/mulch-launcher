@@ -119,17 +119,6 @@ impl Status {
             Status::Updating(_) | Status::UpdateAvailable(_) | Status::UpdateAtLastStart(_) | Status::WaitingForGame
         )
     }
-
-    /// A short form for the tile.
-    pub fn short(&self) -> String {
-        match self {
-            Status::Updating(Some(percent)) => format!("Updating {percent}%"),
-            Status::Updating(None) => "Updating".into(),
-            Status::UpdateAvailable(_) | Status::UpdateAtLastStart(_) => "Update waiting".into(),
-            Status::WaitingForGame => "Update after game".into(),
-            other => other.label(),
-        }
-    }
 }
 
 /// How long ago `when` was, from `now` (both Unix seconds).
@@ -1475,8 +1464,6 @@ mod tests {
         assert!(!Status::KeptByLauncher("Epic Games").is_busy());
         assert!(!Status::UpdatedAt("Epic Games", 0).is_busy());
         assert!(!Status::TurnOnAutoUpdate("EA app").is_busy());
-        assert_eq!(Status::Updating(Some(63)).short(), "Updating 63%");
-        assert_eq!(Status::UpdateAvailable("Battle.net").short(), "Update waiting");
         assert_eq!(Status::UpdateAvailable("Battle.net").label(), "Update waiting in Battle.net");
         assert_eq!(
             Status::UpdateAtLastStart("Rockstar Games").label(),

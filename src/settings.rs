@@ -38,10 +38,6 @@ pub struct Settings {
     /// Pinned games (by id), in the order they were pinned: shown first and
     /// kept up to date while MulchLauncher runs.
     pub pinned: Vec<String>,
-    /// Let the PC sleep while MulchLauncher runs. Off by default: MulchLauncher
-    /// keeps the PC awake (the display can still turn off), so pinned games
-    /// keep updating.
-    pub allow_sleep: bool,
     /// Where the user last put the window. Kept in the data folder, so it
     /// stays the same when the app updates.
     pub window: Option<WindowPlace>,
@@ -64,6 +60,11 @@ fn path() -> Option<PathBuf> {
 }
 
 impl Settings {
+    /// Remembered pins on uninstalled games must not prevent sleep.
+    pub fn keep_awake<'a>(&self, mut installed: impl Iterator<Item = &'a String>) -> bool {
+        !self.pinned.is_empty() && installed.any(|id| self.pinned.contains(id))
+    }
+
     pub fn load() -> Self {
         path()
             .and_then(|p| fs::read_to_string(p).ok())
@@ -78,6 +79,38 @@ impl Settings {
         }
         if let Ok(text) = serde_json::to_string_pretty(self) {
             let _ = fs::write(path, text);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_installed_pins_prevent_sleep() {
+        let mut settings = Settings::default();
+        let installed = ["one".to_string(), "two".to_string()];
+        assert!(!settings.keep_awake(installed.iter()));
+        settings.pinned.push("missing".into());
+        assert!(!settings.keep_awake(installed.iter()));
+        settings.pinned.extend(installed.clone());
+        assert!(settings.keep_awake(installed.iter()));
+        settings.pinned.pop();
+        assert!(settings.keep_awake(installed.iter()));
+        settings.pinned.pop();
+        assert!(!settings.keep_awake(installed.iter()));
+    }
+
+    #[test]
+    fn legacy_sleep_setting_is_ignored_and_removed_on_save() {
+        for value in [true, false] {
+            let old = serde_json::json!({"allow_sleep": value, "pinned": ["one"], "theme": "dark"});
+            let settings: Settings = serde_json::from_value(old).unwrap();
+            assert_eq!(settings.theme, ThemeChoice::Dark);
+            assert!(settings.keep_awake(["one".to_owned()].iter()));
+            assert!(!settings.keep_awake(std::iter::empty()));
+            assert!(serde_json::to_value(settings).unwrap().get("allow_sleep").is_none());
         }
     }
 }
